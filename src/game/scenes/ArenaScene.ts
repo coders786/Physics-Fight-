@@ -32,6 +32,9 @@ import {
   STEP_VEL_SCALE,
   WEAPON_SPECS,
   WeaponId,
+  BLOCK_MAX_HP,
+  BLOCK_CRACK_RATIO,
+  GRAVITY_Y,
 } from '../constants';
 import {
   ARENAS,
@@ -57,9 +60,12 @@ import {
   SurfaceKind,
   updateKeyboardAimState,
   WindState,
+  computeWeightSquash,
+  projectileGravityCompensation,
 } from '../rules';
 import { playShutterReveal, transitionWithShutter } from '../shutter';
 import { ensureGameTextures, WEAPON_ART } from '../textures';
+import { TouchControls } from '../touch';
 
 const PARTICLE_POOL_SIZE = 96;
 const FLAME_POOL_SIZE = 40;
@@ -113,6 +119,8 @@ interface TerrainBlock {
   damaged: boolean;
   pillarGroup?: string;
   joints: StructuralJoint[];
+  /** Anchored structural stone: it dents and shakes but never breaks. */
+  bedrock: boolean;
   destroyed: boolean;
 }
 
@@ -213,6 +221,10 @@ interface Projectile {
   bounces: number;
   /** Bodies already damaged by a piercing round. */
   hitIds: Set<number>;
+  /** Per-body gravity multiplier (1 = full weight, 0 = floats). */
+  gravityScale: number;
+  /** Heavy physical object: tumbles, crushes blocks and never balloons. */
+  heavy: boolean;
   destroyed: boolean;
 }
 
@@ -260,6 +272,7 @@ export class ArenaScene extends Phaser.Scene {
   private shutterReveal = false;
   private arenaIndex = 0;
   private blueprint!: ArenaBlueprint;
+  private touch?: TouchControls;
 
   private p1!: Fighter;
   private p2!: Fighter;
@@ -636,6 +649,8 @@ export class ArenaScene extends Phaser.Scene {
       this.matter?.world?.off('collisionstart', this.onCollisionStart);
       this.onCollisionStart = undefined;
     }
+    this.touch?.destroyAll();
+    this.touch = undefined;
     if (this.onWindowBlur) {
       window.removeEventListener('blur', this.onWindowBlur);
       this.onWindowBlur = undefined;
@@ -684,14 +699,10 @@ export class ArenaScene extends Phaser.Scene {
           : def.material === 'wood'
             ? 0.0028
             : 0.0016;
-      const maxHp =
-        def.material === 'stone'
-          ? 110
-          : def.material === 'wood'
-            ? 56
-            : def.material === 'snow'
-              ? 44
-              : 30;
+      const maxHp = BLOCK_MAX_HP[def.material];
+      // Anchored / pillar stone is structural bedrock: it can be cracked and
+      // shaken loose but never deleted, so cover can't be erased by ammo alone.
+      const bedrock = def.material === 'stone' && (Boolean(def.anchored) || Boolean(def.pillarGroup));
 
       const startStatic = Boolean(def.anchored) || Boolean(def.pillarGroup);
       // Precise flat-faced box hitbox (1px minimal chamfer eliminates corner-rolling/overlap jitter)
@@ -736,6 +747,7 @@ export class ArenaScene extends Phaser.Scene {
         damaged: false,
         pillarGroup: def.pillarGroup,
         joints: [],
+        bedrock,
         destroyed: false,
       };
       this.blocks.push(tb);
@@ -975,6 +987,7 @@ export class ArenaScene extends Phaser.Scene {
    */
   private layoutUi(): void {
     const view = getWorldView(this);
+    this.touch?.layout(view, this.cameras.main?.zoom ?? 1);
     const scale = Phaser.Math.Clamp(view.width / GAME_WIDTH, 0.85, 1.6);
     const margin = 16 * scale;
     const pad = Math.round(6 * scale);
@@ -1120,6 +1133,7 @@ export class ArenaScene extends Phaser.Scene {
       this.scale.off('resize', onResize);
     });
 
+    this.touch = new TouchControls(this);
     this.layoutUi();
   }
 
@@ -1302,6 +1316,7 @@ export class ArenaScene extends Phaser.Scene {
     this.checkProjectileCollision(bodyB, bodyA);
     this.checkBlockFighterImpact(bodyA, bodyB);
     this.checkBlockFighterImpact(bodyB, bodyA);
+    this.checkWeightImpact(bodyA, bodyB);
 
     const p1Body = this.p1.body;
     const p2Body = this.p2.body;
@@ -1532,6 +1547,59 @@ export class ArenaScene extends Phaser.Scene {
     }
     this.bodyToPickup.delete((pickup.sprite.body as MatterJS.BodyType).id);
     pickup.sprite.destroy();
+  }
+
+  /**
+   * Weight transfer between solids.
+   *
+   * A structure only holds while its supports do. When a heavy body (a falling
+   * slab, a shoved piano, a rolling boulder) lands on another block, the block
+   * underneath takes damage in proportion to the momentum it absorbed, so
+   * towers and bridges collapse under their own load instead of hanging in the
+   * air once something gives way.
+   */
+  private checkWeightImpact(bodyA: MatterJS.BodyType, bodyB: MatterJS.BodyType): void {
+    const blockA = this.bodyToBlock.get(bodyA.id);
+    const blockB = this.bodyToBlock.get(bodyB.id);
+    const projA = this.bodyToProj.get(bodyA.id);
+    const projB = this.bodyToProj.get(bodyB.id);
+
+    const squash = (
+      target: TerrainBlock,
+      other: MatterJS.BodyType,
+      otherSpeed: number,
+      otherMass: number
+    ) => {
+      if (target.destroyed || target.bedrock) return;
+      if (otherSpeed < 5.2) return;
+      const dropPx = Math.max(0, other.position.y - target.body.position.y);
+      const damage = computeWeightSquash({
+        material: target.material,
+        mass: otherMass,
+        impactSpeed: otherSpeed,
+        dropPx,
+      });
+      if (damage < 1) return;
+      const dx = other.position.x - target.body.position.x;
+      const dy = other.position.y - target.body.position.y;
+      const len = Math.hypot(dx, dy) || 1;
+      this.damageBlock(target, damage, (dx / len) * 0.006, (dy / len) * 0.006);
+    };
+
+    if (blockA && blockB) {
+      // Slab on slab: the lower/less-supported board takes the load.
+      const lower = blockA.body.position.y >= blockB.body.position.y ? blockA : blockB;
+      const upper = lower === blockA ? blockB : blockA;
+      squash(lower, upper.body, Math.abs(upper.body.velocity.y), upper.body.mass);
+      return;
+    }
+    if (blockA && projB && projB.heavy) {
+      squash(blockA, bodyB, Math.hypot(bodyB.velocity.x, bodyB.velocity.y), bodyB.mass);
+      return;
+    }
+    if (blockB && projA && projA.heavy) {
+      squash(blockB, bodyA, Math.hypot(bodyA.velocity.x, bodyA.velocity.y), bodyA.mass);
+    }
   }
 
   private checkProjectileCollision(projBody: MatterJS.BodyType, other: MatterJS.BodyType): void {
@@ -1791,7 +1859,17 @@ export class ArenaScene extends Phaser.Scene {
       }
     }
 
-    if ((tb.material === 'ice' || tb.material === 'snow') && tb.hp <= tb.maxHp * 0.55) {
+    if (tb.bedrock) {
+      // Only cosmetic damage: bedrock keeps its body, it just shakes.
+      if (!tb.damaged && tb.hp <= tb.maxHp * BLOCK_CRACK_RATIO) {
+        tb.damaged = true;
+        tb.sprite.setTint(0xd8d2c6);
+      }
+      tb.hp = Math.max(tb.hp, 1);
+      return;
+    }
+
+    if ((tb.material === 'ice' || tb.material === 'snow') && tb.hp <= tb.maxHp * BLOCK_CRACK_RATIO) {
       if (body.isStatic) {
         this.matter.body.setStatic(body, false);
         this.matter.body.setInertia(body, body.inertia * 1.35);
@@ -1800,7 +1878,7 @@ export class ArenaScene extends Phaser.Scene {
       this.breakBlockConstraints(tb);
     }
 
-    if (tb.material === 'stone' && !tb.damaged && tb.hp <= tb.maxHp * 0.6) {
+    if (tb.material === 'stone' && !tb.damaged && tb.hp <= tb.maxHp * BLOCK_CRACK_RATIO) {
       tb.damaged = true;
       tb.sprite.setTexture('block_stone_damaged');
       if (body.isStatic) {
@@ -2003,19 +2081,32 @@ export class ArenaScene extends Phaser.Scene {
     if (Phaser.Input.Keyboard.JustDown(this.keys.p2Dash)) this.latchP2.dashJust = true;
     if (Phaser.Input.Keyboard.JustDown(this.keys.p2Shoot)) this.latchP2.shootJust = true;
 
+    // Keyboard and touch are merged into one virtual controller per fighter, so
+    // the physics loop never has to know which one is being used.
+    const touchEdges = this.touch?.consumeEdges();
+    if (touchEdges) {
+      if (touchEdges.p1.up) this.latchP1.upJust = true;
+      if (touchEdges.p1.dash) this.latchP1.dashJust = true;
+      if (touchEdges.p1.fire) this.latchP1.shootJust = true;
+      if (touchEdges.p2.up) this.latchP2.upJust = true;
+      if (touchEdges.p2.dash) this.latchP2.dashJust = true;
+      if (touchEdges.p2.fire) this.latchP2.shootJust = true;
+    }
+    const t1 = this.touch?.p1;
+    const t2 = this.touch?.p2;
     const p1Held = {
-      left: this.keys.p1Left.isDown,
-      right: this.keys.p1Right.isDown,
-      up: this.keys.p1Up.isDown,
-      down: this.keys.p1Down.isDown,
-      shootHeld: this.keys.p1Shoot.isDown,
+      left: this.keys.p1Left.isDown || t1?.left === true,
+      right: this.keys.p1Right.isDown || t1?.right === true,
+      up: this.keys.p1Up.isDown || t1?.up === true,
+      down: this.keys.p1Down.isDown || t1?.down === true,
+      shootHeld: this.keys.p1Shoot.isDown || t1?.fire === true,
     };
     const p2Held = {
-      left: this.keys.p2Left.isDown,
-      right: this.keys.p2Right.isDown,
-      up: this.keys.p2Up.isDown,
-      down: this.keys.p2Down.isDown,
-      shootHeld: this.keys.p2Shoot.isDown,
+      left: this.keys.p2Left.isDown || t2?.left === true,
+      right: this.keys.p2Right.isDown || t2?.right === true,
+      up: this.keys.p2Up.isDown || t2?.up === true,
+      down: this.keys.p2Down.isDown || t2?.down === true,
+      shootHeld: this.keys.p2Shoot.isDown || t2?.fire === true,
     };
 
     // Fixed 90Hz Matter.js accumulator (up to 4 substeps) so fighter control & gravity stay locked together
@@ -2046,6 +2137,7 @@ export class ArenaScene extends Phaser.Scene {
       this.latchP2.dashJust = false;
       this.latchP2.shootJust = false;
 
+      this.applyProjectileGravity();
       this.matter.world.step(FIXED_STEP_MS);
       this.applyThrustSteering(this.p1, FIXED_STEP_MS);
       this.applyThrustSteering(this.p2, FIXED_STEP_MS);
@@ -2509,7 +2601,10 @@ export class ArenaScene extends Phaser.Scene {
         f.jumpLeaveMs = 80;
         f.airDragJitter = Phaser.Math.FloatBetween(-0.004, 0.01);
         const weightJumpMod = 1 / Math.sqrt(weaponWeight);
-        const jumpUnits = MOVE.jumpSpeed * weightJumpMod * moveFactor;
+        // Dash-jump: jumping out of a dash keeps the dash momentum and adds a
+        // launch boost, so a dash + jump crosses most of the arena in one arc.
+        const dashBoost = f.dashActiveMs > 0 ? MOVE.dashJumpBoost : 1;
+        const jumpUnits = MOVE.jumpSpeed * weightJumpMod * moveFactor * dashBoost;
         this.matter.body.setVelocity(body, { x: body.velocity.x, y: -jumpUnits });
         // Newton's 3rd Law: equal-and-opposite downward takeoff reaction onto dynamic supporting block
         if (f.groundBlock && !f.groundBlock.destroyed && !f.groundBlock.body.isStatic) {
@@ -2592,7 +2687,7 @@ export class ArenaScene extends Phaser.Scene {
           // Diagonal dashes trade a little speed for lift; a flat dash keeps the
           // vertical momentum you already had (no artificial float).
           const dashVy =
-            dy !== 0 ? (dy / len) * dashSpeed * 0.78 : body.velocity.y;
+            dy !== 0 ? (dy / len) * dashSpeed * MOVE.dashLiftTrade : body.velocity.y;
           this.matter.body.setVelocity(body, { x: dashVx, y: dashVy });
           f.squintMs = 150;
           this.spawnBurst(
@@ -3019,7 +3114,7 @@ export class ArenaScene extends Phaser.Scene {
               bodyW: 12,
               bodyH: 8,
               restitution: 0.1,
-              ignoreGravity: true,
+              gravityScale: 0.14,
               damage: perRound,
             }
           );
@@ -3049,7 +3144,7 @@ export class ArenaScene extends Phaser.Scene {
             bodyW: 10,
             bodyH: 6,
             restitution: 0.05,
-            ignoreGravity: true,
+            gravityScale: 0.18,
           }
         );
         break;
@@ -3067,7 +3162,7 @@ export class ArenaScene extends Phaser.Scene {
           bodyW: 26,
           bodyH: 6,
           restitution: 0.05,
-          ignoreGravity: true,
+          gravityScale: 0.06,
           pierce: 3,
           ttlMs: 2400,
         });
@@ -3110,7 +3205,7 @@ export class ArenaScene extends Phaser.Scene {
           restitution: 0.92,
           friction: 0,
           frictionAir: 0.001,
-          ignoreGravity: true,
+          gravityScale: 0.45,
           ttlMs: 4500,
         });
         break;
@@ -3129,6 +3224,7 @@ export class ArenaScene extends Phaser.Scene {
           restitution: 0.22,
           friction: 0.012,
           frictionAir: 0.0015,
+          gravityScale: 1,
           ttlMs: 7000,
           angularVel: f.facing * 0.34 * STEP_VEL_SCALE,
         });
@@ -3137,20 +3233,55 @@ export class ArenaScene extends Phaser.Scene {
 
       // ----------------------------------------------------------------- drop
       case 'drop': {
-        // Grand Piano: dropped from the ceiling wherever you aimed.
+        // Grand Piano: hurled along the aim line. It is a real physical body -
+        // it tumbles under full gravity, keeps its mass, and crushes whatever
+        // it lands on. Aiming steeply down instead drops it from above.
         sound.piano();
-        const dropX = Phaser.Math.Clamp(muzzleX + dirX * 250, 70, GAME_WIDTH - 70);
-        this.spawnProjectile(f, 'piano', dropX, -90, 0, 2, {
-          tex: 'prop_piano',
-          w: 96,
-          h: 76,
-          bodyW: 80,
-          bodyH: 56,
-          density: 0.016,
-          restitution: 0.08,
-          ttlMs: 6000,
-          angularVel: f.facing * 0.05 * STEP_VEL_SCALE,
-        });
+        const thrownDown = dirY > 0.55;
+        if (thrownDown) {
+          const dropX = Phaser.Math.Clamp(f.bodySprite.x + dirX * 180, 70, GAME_WIDTH - 70);
+          this.spawnProjectile(f, 'piano', dropX, -90, 0, 3, {
+            tex: 'prop_piano',
+            w: 92,
+            h: 72,
+            bodyW: 76,
+            bodyH: 54,
+            density: 0.05,
+            restitution: 0.06,
+            friction: 0.6,
+            gravityScale: 1,
+            heavy: true,
+            ttlMs: 6000,
+            angularVel: f.facing * 0.06 * STEP_VEL_SCALE,
+          });
+        } else {
+          // Flat throw: a heavy lob that keeps its line long enough to be a
+          // projectile, then falls like the 300 kg object it is.
+          const throwSpeed = 13.5 * (1 - Math.abs(dirY) * 0.25);
+          this.spawnProjectile(
+            f,
+            'piano',
+            muzzleX,
+            muzzleY - 4,
+            dirX * throwSpeed,
+            dirY * throwSpeed - 3.2,
+            {
+              tex: 'prop_piano',
+              w: 92,
+              h: 72,
+              bodyW: 76,
+              bodyH: 54,
+              density: 0.05,
+              restitution: 0.08,
+              friction: 0.55,
+              frictionAir: 0.004,
+              gravityScale: 1,
+              heavy: true,
+              ttlMs: 6000,
+              angularVel: (dirX >= 0 ? 1 : -1) * 0.35 * STEP_VEL_SCALE,
+            }
+          );
+        }
         break;
       }
 
@@ -3165,6 +3296,7 @@ export class ArenaScene extends Phaser.Scene {
           bodyW: 40,
           bodyH: 40,
           restitution: 0.3,
+          gravityScale: 0.7,
           ttlMs: 5200,
           angularVel: f.facing * 0.15 * STEP_VEL_SCALE,
         });
@@ -3200,7 +3332,7 @@ export class ArenaScene extends Phaser.Scene {
           bodyW: 28,
           bodyH: 10,
           restitution: 0,
-          ignoreGravity: true,
+          gravityScale: 0.16,
           ttlMs: 4000,
         });
         // Rocket kick: fire at the floor to launch yourself.
@@ -3235,7 +3367,7 @@ export class ArenaScene extends Phaser.Scene {
           density: 0.002,
           restitution: 0.4,
           frictionAir: 0.004,
-          ignoreGravity: true,
+          gravityScale: 0,
           ttlMs: 1900,
           homing: true,
         });
@@ -3485,6 +3617,10 @@ export class ArenaScene extends Phaser.Scene {
       pierce?: number;
       /** Steer toward the opponent every frame. */
       homing?: boolean;
+      /** Per-body gravity multiplier: 1 = full weight, 0 = floats dead straight. */
+      gravityScale?: number;
+      /** Heavy physical object (piano, boulder): crushes blocks it lands on. */
+      heavy?: boolean;
     }
   ): void {
     const spec = WEAPON_SPECS[owner.weaponId];
@@ -3553,6 +3689,8 @@ export class ArenaScene extends Phaser.Scene {
       homing: opts.homing ?? false,
       bounces: 0,
       hitIds: new Set<number>(),
+      gravityScale: opts.gravityScale ?? 1,
+      heavy: opts.heavy ?? (kind === 'piano' || kind === 'boulder'),
       destroyed: false,
     };
     this.projectiles.push(proj);
@@ -3597,6 +3735,26 @@ export class ArenaScene extends Phaser.Scene {
     }
   }
 
+  /**
+   * Per-body gravity for projectiles.
+   *
+   * Matter pulls every dynamic body with the world gravity, so lighter-than-his
+   * rounds (a sidearm slug, a rocket) get the difference subtracted back each
+   * substep and heavy objects (piano, boulder) fall with their full weight.
+   */
+  private applyProjectileGravity(): void {
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.destroyed || p.gravityScale >= 1) continue;
+      const body = p.sprite.body as MatterJS.BodyType;
+      if (body.isSleeping) continue;
+      this.matter.body.applyForce(body, body.position, {
+        x: 0,
+        y: projectileGravityCompensation(body.mass, GRAVITY_Y, p.gravityScale),
+      });
+    }
+  }
+
   private updateProjectiles(dtMs: number): void {
     const halfPlayer = PLAYER_SIZE * 0.47;
     const halfBlock = BLOCK_SIZE * 0.48;
@@ -3637,6 +3795,22 @@ export class ArenaScene extends Phaser.Scene {
           p.sprite.setRotation(nextAngle);
           if (Math.random() < 0.35) {
             this.spawnBurst(p.sprite.x, p.sprite.y, COLORS.SHIELD_CYAN, 1);
+          }
+        }
+      }
+
+      // Heavy round objects roll instead of sliding: keep spin matched to travel.
+      if (!p.destroyed && p.heavy) {
+        const hBody = p.sprite.body as MatterJS.BodyType;
+        if (!hBody.isSleeping) {
+          const vx = hBody.velocity.x;
+          const vy = hBody.velocity.y;
+          if (Math.hypot(vx, vy) > 0.8) {
+            const radius = (p.sprite.displayWidth + p.sprite.displayHeight) * 0.25;
+            this.matter.body.setAngularVelocity(
+              hBody,
+              (vx / Math.max(8, radius)) * STEP_VEL_SCALE
+            );
           }
         }
       }

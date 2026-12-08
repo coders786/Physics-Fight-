@@ -4,6 +4,8 @@ export const GAME_WIDTH = GRID_COLS * BLOCK_SIZE; // 1276
 export const GAME_HEIGHT = 720;
 export const GROUND_HEIGHT = 34;
 export const PHYSICS_HZ = 90;
+/** World gravity (Matter units). Mirrored into the Phaser config in main.ts. */
+export const GRAVITY_Y = 1.9;
 export const FIXED_STEP_MS = 1000 / PHYSICS_HZ;
 export const STEP_VEL_SCALE = 60 / PHYSICS_HZ;
 
@@ -35,7 +37,7 @@ export const MOVE = {
   iceDecel: 2.2,
   snowAccel: 20,
   snowDecel: 30,
-  maxMomentum: 19,
+  maxMomentum: 22,
   jumpSpeed: 14.4, // 864 px/s → ~196 px apex at gravity 1.9 (clears a 3-block deck)
   jumpCutFactor: 0.42,
   fallGravityBoost: 9, // extra u/s² while descending
@@ -47,8 +49,14 @@ export const MOVE = {
   wallJumpPush: 6.6,
   wallJumpLift: 11.0,
   wallDetectPx: 10,
-  dashSpeed: 15.5,
-  dashMs: 170,
+  // A dash is a committed launch: ~250 ms at 19.5 u/s carries a cube ~285 px,
+  // and the momentum is preserved so a dash-jump crosses most of an arena.
+  dashSpeed: 19.5,
+  dashMs: 250,
+  /** Diagonal dashes convert this much of the dash into lift. */
+  dashLiftTrade: 0.92,
+  /** Jump strength multiplier while a dash is still active (dash-jump). */
+  dashJumpBoost: 1.24,
 };
 export const JUMP_HOLD_MAX_MS = 300;
 export const MAX_ENERGY = 100;
@@ -210,7 +218,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.05,
     recoil: 0.02,
     weight: 0.94,
-    energyCost: 18,
+    energyCost: 20,
   },
   // Spray: cheapest bullets, accuracy blooms while the trigger is held.
   smg: {
@@ -224,7 +232,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.012,
     recoil: 0.007,
     weight: 0.95,
-    energyCost: 4.5,
+    energyCost: 5,
   },
   // Rail: hypervelocity slug that punches through cover and one fighter.
   sniper: {
@@ -237,7 +245,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.08,
     recoil: 0.058,
     weight: 1.06,
-    energyCost: 32,
+    energyCost: 36,
   },
   // Flame: only burn source in the game - chip damage plus a damage-over-time.
   flamethrower: {
@@ -251,7 +259,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.014,
     recoil: 0.01,
     weight: 1.02,
-    energyCost: 3.2,
+    energyCost: 3.4,
   },
   // Ricochet: pinballs off the level, gaining speed with every bounce.
   plasma: {
@@ -264,7 +272,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.052,
     recoil: 0.018,
     weight: 0.96,
-    energyCost: 14,
+    energyCost: 16,
   },
   // Roller: heavy rock that rolls along the floor crushing whatever it touches.
   boulder: {
@@ -277,20 +285,21 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.086,
     recoil: 0.044,
     weight: 1.08,
-    energyCost: 26,
+    energyCost: 34,
   },
-  // Drop: the piano falls from the sky onto whatever you aim at.
+  // Throw: the piano is hurled along the aim line, tumbles under real gravity
+  // and crushes whatever it lands on. Aiming down still drops it on your head.
   piano: {
     id: 'piano',
     name: 'Grand Piano',
     archetype: 'drop',
-    tagline: 'OVERHEAD DROP',
+    tagline: 'HURL - CRUSHES',
     cooldownMs: 1120,
     damage: 42,
     knockback: 0.112,
     recoil: 0.02,
-    weight: 1.14,
-    energyCost: 42,
+    weight: 1.2,
+    energyCost: 45,
   },
   // Trap: lobs a cage that locks the target in place.
   cage: {
@@ -303,7 +312,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.03,
     recoil: 0.022,
     weight: 1.02,
-    energyCost: 20,
+    energyCost: 22,
   },
   // Thrust: no projectile - the fighter becomes the weapon.
   jet: {
@@ -316,7 +325,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.098,
     recoil: 0,
     weight: 0.93,
-    energyCost: 26,
+    energyCost: 30,
   },
   // Rocket: splash damage plus a launch kick, even straight down.
   rocket: {
@@ -329,7 +338,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.108,
     recoil: 0.075,
     weight: 1.1,
-    energyCost: 38,
+    energyCost: 45,
   },
   // Beam: instant piercing lance that lingers as a damaging wall.
   laser: {
@@ -342,7 +351,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.092,
     recoil: 0.065,
     weight: 1.06,
-    energyCost: 35,
+    energyCost: 40,
   },
   // Homing: slow crystal that steers into the opponent.
   staff: {
@@ -355,7 +364,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.09,
     recoil: 0.03,
     weight: 1.0,
-    energyCost: 34,
+    energyCost: 39,
   },
 };
 
@@ -364,3 +373,22 @@ export const ALL_WEAPON_IDS: WeaponId[] = Object.keys(WEAPON_SPECS) as WeaponId[
 export type PickupType = 'shield' | 'energy' | 'medkit';
 
 export type BlockMaterial = 'wood' | 'ice' | 'snow' | 'stone';
+
+/**
+ * Impact hit points per block material. Tough enough that a few stray rounds do
+ * not delete the level: wood survives ~4 sidearm bursts, snow/ice crumple
+ * sooner, stone soaks far more. Anchored structural stone is treated as bedrock
+ * and never breaks (see `BLOCK_INDESTRUCTIBLE`).
+ */
+export const BLOCK_MAX_HP: Record<BlockMaterial, number> = {
+  stone: 150,
+  wood: 96,
+  snow: 62,
+  ice: 48,
+};
+
+/** Fraction of max HP a material must lose before it cracks and goes dynamic. */
+export const BLOCK_CRACK_RATIO = 0.55;
+
+/** Anchored / pillar stone is bedrock: it dents but never breaks. */
+export const BLOCK_INDESTRUCTIBLE_MATERIALS: BlockMaterial[] = ['stone'];

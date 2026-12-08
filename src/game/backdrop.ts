@@ -151,24 +151,22 @@ export function createViewportBackdrop(
       // The visible soil is a fixed slab depth so a very tall window sees the
       // plateau drop into darkness rather than an enormous grey wall of earth.
       const rockTop = groundTop + GROUND_HEIGHT;
-      const rockSlab = rockTop + 170;
+      // The cut-away keeps going all the way down the viewport (portrait phones
+      // and tall windows expose a lot of it) and fades from earth to deep rock
+      // instead of ending in a flat black band.
       if (bottom > rockTop) {
-        const bandBottom = Math.min(bottom, rockSlab);
+        const bandBottom = bottom;
         back.fillGradientStyle(
           COLORS.BEDROCK_BASE,
           COLORS.BEDROCK_BASE,
-          COLORS.BEDROCK_DARK,
-          COLORS.BEDROCK_DARK,
+          0x07090b,
+          0x07090b,
           1,
           1,
           1,
           1
         );
         back.fillRect(left, rockTop, width, bandBottom - rockTop);
-        if (bottom > rockSlab) {
-          back.fillStyle(0x0a0d0f, 1);
-          back.fillRect(left, rockSlab, width, bottom - rockSlab);
-        }
 
         // Deterministic rock speckles so the cut-away reads as earth, not void.
         const rockH = bandBottom - rockTop;

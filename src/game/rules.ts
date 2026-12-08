@@ -888,16 +888,72 @@ export function pickRandomWeaponId(
   return pool[idx];
 }
 
+/**
+ * Grounded arenas are the fairest place to fight (no accidental ring-outs), so
+ * they are drawn more often than the abyss stages — but still at random, so a
+ * session shuffles through the whole roster instead of repeating one layout.
+ */
+export const ARENA_GROUND_WEIGHT = 2.6;
+
 export function pickRandomArenaIndex(
   lastIndex: number | null,
   rng: () => number = Math.random
 ): number {
   if (ARENAS.length <= 1) return 0;
-  let idx = Math.floor(rng() * ARENAS.length) % ARENAS.length;
+  const weights = ARENAS.map((a) => (a.hasGroundFloor ? ARENA_GROUND_WEIGHT : 1));
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  let roll = Math.min(total - 1e-6, Math.max(0, rng() * total));
+  let idx = weights.length - 1;
+  for (let i = 0; i < weights.length; i++) {
+    if (roll < weights[i]) {
+      idx = i;
+      break;
+    }
+    roll -= weights[i];
+  }
   if (lastIndex !== null && idx === lastIndex) {
     idx = (idx + 1 + Math.floor(rng() * (ARENAS.length - 1))) % ARENAS.length;
   }
   return idx;
+}
+
+/**
+ * Extra per-step force that makes a body feel lighter than world gravity.
+ *
+ * Matter applies `mass * gravity.y * gravity.scale` to every dynamic body, so
+ * subtracting `(1 - scale)` of it gives a projectile its own gravity
+ * multiplier without touching global gravity (`scale = 0` → floats, `1` → full
+ * weight).
+ */
+export function projectileGravityCompensation(
+  mass: number,
+  gravityY: number,
+  gravityScale: number,
+  gravityScaleUnit = 0.001
+): number {
+  const clamped = Math.max(0, Math.min(1, gravityScale));
+  return -(1 - clamped) * mass * gravityY * gravityScaleUnit;
+}
+
+/**
+ * Damage a block takes when something heavy lands on it.
+ *
+ * The load a structure can carry is finite: a falling slab crushes the board
+ * under it in proportion to its momentum, so towers and bridges collapse under
+ * their own weight once a support gives way. Stone shrugs most of it off.
+ */
+export function computeWeightSquash(params: {
+  material: BlockMaterial;
+  mass: number;
+  impactSpeed: number;
+  dropPx: number;
+}): number {
+  const { material, mass, impactSpeed, dropPx } = params;
+  const toughness = material === 'stone' ? 2.4 : material === 'wood' ? 1 : material === 'snow' ? 1.35 : 1.5;
+  // Matter masses are density * area, which runs ~10x a "sensible" slab weight;
+  // dividing by 10 keeps ordinary settling chips small and a thrown piano lethal.
+  const momentum = (mass / 10) * Math.max(0, impactSpeed) + dropPx * 0.02;
+  return Math.max(0, Math.min(55, Math.round(momentum / toughness)));
 }
 
 function buildArena1(): ArenaBlueprint {

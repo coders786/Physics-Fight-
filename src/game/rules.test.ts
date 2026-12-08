@@ -30,6 +30,8 @@ import {
   getHealthBarColor,
   pickRandomArenaIndex,
   pickRandomWeaponId,
+  computeWeightSquash,
+  projectileGravityCompensation,
   resolveKeyboardAimTarget,
   segmentIntersectsAABB,
   updateKeyboardAimState,
@@ -686,3 +688,71 @@ test('arena hasGroundFloor is explicitly defined across all 10 arenas (Grounded:
   }
 });
 
+
+test('per-body projectile gravity and weight crushing stay physical', () => {
+  // A full-weight body gets no compensation, a floating one cancels gravity.
+  assert.ok(projectileGravityCompensation(10, 1.9, 1) === 0);
+  const float = projectileGravityCompensation(10, 1.9, 0);
+  assert.ok(float < 0, 'floating rounds must be pushed back up');
+  assert.equal(Math.round(float * 1000) / 1000, -0.019);
+  // Half gravity sits between the two, and out-of-range input is clamped.
+  const half = projectileGravityCompensation(10, 1.9, 0.5);
+  assert.ok(half > float && half < 0, 'half gravity sits between floating and full weight');
+  assert.ok(projectileGravityCompensation(10, 1.9, 4) === 0);
+
+  // Heavier/faster impacts break blocks harder; stone shrugs off the most.
+  const lightWood = computeWeightSquash({
+    material: 'wood',
+    mass: 4,
+    impactSpeed: 6,
+    dropPx: 20,
+  });
+  const heavyWood = computeWeightSquash({
+    material: 'wood',
+    mass: 40,
+    impactSpeed: 14,
+    dropPx: 120,
+  });
+  const heavyStone = computeWeightSquash({
+    material: 'stone',
+    mass: 40,
+    impactSpeed: 14,
+    dropPx: 120,
+  });
+  assert.ok(heavyWood > lightWood, 'a heavier slab must crush more');
+  assert.ok(heavyStone < heavyWood, 'stone must resist weight damage');
+  assert.ok(heavyWood <= 55, 'weight damage is capped so nothing is one-shot');
+  assert.equal(
+    computeWeightSquash({ material: 'wood', mass: 4, impactSpeed: 0, dropPx: 0 }),
+    0
+  );
+});
+
+test('grounded arenas are drawn more often than abyss stages, still at random', () => {
+  const counts = new Map<number, number>();
+  let seed = 0.123;
+  const rng = () => {
+    seed = (seed * 9301 + 49297) % 233280;
+    return seed / 233280;
+  };
+  const draws = 4000;
+  for (let i = 0; i < draws; i++) {
+    const idx = pickRandomArenaIndex(null, rng);
+    counts.set(idx, (counts.get(idx) ?? 0) + 1);
+  }
+  let grounded = 0;
+  let abyss = 0;
+  for (const [idx, n] of counts) {
+    if (ARENAS[idx].hasGroundFloor) grounded += n;
+    else abyss += n;
+  }
+  const groundedArenas = ARENAS.filter((a) => a.hasGroundFloor).length;
+  const abyssArenas = ARENAS.length - groundedArenas;
+  const groundedPerArena = grounded / groundedArenas;
+  const abyssPerArena = abyss / abyssArenas;
+  assert.ok(
+    groundedPerArena > abyssPerArena * 1.8,
+    `grounded arenas should dominate (${groundedPerArena.toFixed(0)} vs ${abyssPerArena.toFixed(0)})`
+  );
+  for (const n of counts.values()) assert.ok(n > 0, 'every arena should still come up eventually');
+});

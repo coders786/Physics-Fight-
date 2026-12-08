@@ -13,7 +13,7 @@ share firing code. The HUD shows the weapon name + tagline under each HP bar.
 | Burner | `flame` | Only **damage-over-time** source: cone flame ignites for ~2.6 s of chip damage | Get close, then back off and let the burn finish the job |
 | Bouncy Plasma | `ricochet` | Ricochet that **charges**: each bounce adds ~9 % speed and ~7 % damage (max 8) | Bank shots; it also hits the shooter once armed |
 | Boulder Cannon | `roller` | Heavy round rock with near-zero friction: it **rolls for ~7 s** and grinds blocks apart | Bowl it along the floor; it keeps threatening after it misses |
-| Grand Piano | `drop` | No forward shot: the piano **falls from the ceiling** where you aim (250 px ahead) | Aim beside an opponent so the drop lands on them |
+| Grand Piano | `drop` | **Hurled** along your aim as a real 300 kg body: it tumbles under full gravity and crushes what it lands on (aim steeply down to drop it instead) | Throw it flat to bowl through cover, or lob it onto a camped opponent |
 | Cage Launcher | `trap` | Lobbed cage that **locks the target in place** for ~2 s (low damage) | Set up a free follow-up hit or a stage hazard push |
 | Jet Arrow | `thrust` | No projectile: **you become the projectile** — the dash auto-aims at the nearest opponent and keeps steering at it for 340 ms, 27 on contact | Gap-close, body-check, or curve round a corner; fire it near cover and it chases the enemy for you |
 | Rocket Launcher | `rocket` | Splash damage in a 135 px blast + **launch kick**: fire downward to rocket-jump | Use the floor to reposition; splash works around corners |
@@ -42,6 +42,39 @@ honest:
 Measured with the in-page probe (`window.__ff`): block penetration stays under
 ~2 px while idle, running, jumping and dashing, and cube-vs-cube overlap stays
 under ~1 px across arenas 3, 8 and 10.
+
+## Physics of the world
+
+- **Dashes are launches.** `MOVE.dashSpeed = 19.5` for `dashMs = 250` carries a
+  cube ~290 px, the momentum is kept afterwards (`maxMomentum` 22), and a jump
+  pressed during the dash gets a `1.24x` boost, so dash → jump clears most of
+  an arena in one arc. Diagonal dashes trade `0.92` of their speed for lift.
+- **Projectiles have their own weight.** Every round carries a gravity
+  multiplier (`gravityScale`): sidearm/SMG rounds `0.14`/`0.18` (a visible drop
+  over a long shot), rail slug `0.06`, rocket `0.16`, plasma `0.45`, cage
+  `0.70`, boulder and piano `1.0`, homing crystal `0` (it flies). Matter applies
+  world gravity to every body, so the difference is subtracted back per substep
+  by `projectileGravityCompensation()`.
+- **Heavy objects roll and crush.** The piano and boulder spin to match their
+  travel and deal `computeWeightSquash()` damage to whatever they land on, so a
+  thrown piano breaks the deck it hits.
+- **Structures carry only so much load.** Block-on-block impacts damage the
+  board underneath in proportion to the momentum absorbed, so a bridge sags and
+  collapses once a support is knocked out.
+- **Not everything breaks.** Wood has 96 HP, snow 62, ice 48 and stone 150, and
+  anchored/pillar stone is **bedrock**: it cracks and shakes but is never
+  deleted, so cover cannot be erased by ammo alone.
+
+## Any screen
+
+- `Scale.RESIZE` + an aspect-fit camera keep the whole arena visible from a
+  4:3 monitor to a 21:9 ultrawide to a portrait phone; the backdrop paints the
+  margin (sky + skyline above, earth strata below) instead of letterbox bars.
+- On touch devices `TouchControls` adds two mirrored clusters (a four-way pad
+  plus FIRE and DASH, one per fighter) sized in screen pixels and divided by the
+  camera zoom, so the same build is playable on a phone, tablet or touchscreen
+  laptop. Keyboard input still works at the same time — the two are merged into
+  one virtual controller per fighter.
 
 ## Rules
 
@@ -75,18 +108,18 @@ immediately after you let go.
 
 | Weapon | Cost | Cooldown | Discharge | Regen (move) | Regen (idle) | Delay | Full refill | Time per dash (28) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Duelist Sidearm | 18 | 620 ms | 29.0/s | 20.7/s | 25.1/s | 164 ms | 4.83 s | 1.35 s |
-| Rattle SMG | 4.5 | 140 ms | 32.1/s | 23.0/s | 27.9/s | 90 ms | 4.35 s | 1.22 s |
-| Rail Sniper | 32 | 960 ms | 33.3/s | 24.5/s | 29.7/s | 232 ms | 4.08 s | 1.14 s |
-| Burner | 3.2 | 90 ms | 35.6/s | 25.9/s | 31.4/s | 90 ms | 3.86 s | 1.08 s |
-| Bouncy Plasma | 14 | 490 ms | 28.6/s | 20.5/s | 24.9/s | 138 ms | 4.88 s | 1.37 s |
-| Boulder Cannon | 26 | 860 ms | 30.2/s | 22.4/s | 27.2/s | 212 ms | 4.46 s | 1.25 s |
-| Grand Piano | 42 | 1120 ms | 37.5/s | 28.2/s | 34.2/s | 264 ms | 3.55 s | 0.99 s |
-| Cage Launcher | 20 | 650 ms | 30.8/s | 22.4/s | 27.2/s | 170 ms | 4.46 s | 1.25 s |
-| Jet Arrow | 26 | 680 ms | 38.2/s | 27.2/s | 33.0/s | 176 ms | 3.68 s | 1.03 s |
-| Rocket Launcher | 38 | 1020 ms | 37.3/s | 27.7/s | 33.6/s | 244 ms | 3.61 s | 1.01 s |
-| Laser Cannon | 35 | 1000 ms | 35.0/s | 25.8/s | 31.3/s | 240 ms | 3.88 s | 1.09 s |
-| Crystal Staff | 34 | 980 ms | 34.7/s | 25.1/s | 30.5/s | 236 ms | 3.98 s | 1.12 s |
+| Duelist Sidearm | 20 | 620 ms | 32.3/s | 23.0/s | 27.8/s | 164 ms | 4.35 s | 0.15 s |
+| Rattle SMG | 5 | 140 ms | 35.7/s | 25.6/s | 31.0/s | 90 ms | 3.91 s | 0.15 s |
+| Rail Sniper | 36 | 960 ms | 37.5/s | 27.6/s | 33.4/s | 232 ms | 3.62 s | 0.17 s |
+| Burner | 3.4 | 90 ms | 37.8/s | 27.5/s | 33.3/s | 90 ms | 3.64 s | 0.15 s |
+| Bouncy Plasma | 16 | 490 ms | 32.7/s | 23.4/s | 28.3/s | 138 ms | 4.27 s | 0.15 s |
+| Boulder Cannon | 34 | 860 ms | 39.5/s | 29.2/s | 35.3/s | 212 ms | 3.42 s | 0.16 s |
+| Grand Piano | 45 | 1120 ms | 40.2/s | 30.7/s | 37.1/s | 264 ms | 3.26 s | 0.20 s |
+| Cage Launcher | 22 | 650 ms | 33.8/s | 24.7/s | 29.9/s | 170 ms | 4.05 s | 0.15 s |
+| Jet Arrow | 30 | 680 ms | 44.1/s | 31.4/s | 38.0/s | 176 ms | 3.18 s | 0.15 s |
+| Rocket Launcher | 45 | 1020 ms | 44.1/s | 32.8/s | 39.7/s | 244 ms | 3.05 s | 0.18 s |
+| Laser Cannon | 40 | 1000 ms | 40.0/s | 29.4/s | 35.6/s | 240 ms | 3.40 s | 0.18 s |
+| Crystal Staff | 39 | 980 ms | 39.8/s | 28.8/s | 34.8/s | 236 ms | 3.47 s | 0.18 s |
 
 Dashing spends 28 energy and forces a recovery pause of
 `max(150 ms, 0.75 * delay)`, so heavy kits are punished a little more for

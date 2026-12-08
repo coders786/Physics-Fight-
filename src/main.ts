@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { COLORS } from './game/constants';
+import { COLORS, GRAVITY_Y } from './game/constants';
 import { ArenaScene } from './game/scenes/ArenaScene';
 import { ControlsScene } from './game/scenes/ControlsScene';
 import { TitleScene } from './game/scenes/TitleScene';
@@ -27,7 +27,7 @@ const config: Phaser.Types.Core.GameConfig = {
   physics: {
     default: 'matter',
     matter: {
-      gravity: { x: 0, y: 1.9 },
+      gravity: { x: 0, y: GRAVITY_Y },
       enableSleeping: true,
       positionIterations: 6,
       velocityIterations: 4,
