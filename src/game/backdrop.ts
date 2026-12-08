@@ -154,6 +154,21 @@ export function createViewportBackdrop(
           1
         );
         back.fillRect(left, rockTop, width, bottom - rockTop);
+
+        // Deterministic rock speckles so the cut-away reads as earth, not void.
+        const rockH = bottom - rockTop;
+        for (let gx = Math.floor(left / 22) * 22; gx < right; gx += 22) {
+          const seed = Math.abs((gx * 2654435761) % 97);
+          const depth = rockTop + 8 + (seed % Math.max(1, Math.floor(rockH - 14)));
+          const wide = 6 + (seed % 9);
+          back.fillStyle(seed % 3 === 0 ? 0x23262b : 0x181b1f, 0.85);
+          back.fillRect(gx + (seed % 7), depth, wide, 3 + (seed % 4));
+        }
+        // Faint horizontal bedding lines
+        back.fillStyle(0x0a0c0e, 0.6);
+        for (let ly = rockTop + 22; ly < bottom; ly += 34) {
+          back.fillRect(left, ly, width, 2);
+        }
       }
     } else {
       // 3b. Void: darkness eases in from the abyss line to the bottom of the view.
