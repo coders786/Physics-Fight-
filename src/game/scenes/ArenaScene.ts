@@ -850,7 +850,7 @@ export class ArenaScene extends Phaser.Scene {
     // Resist edge-rolling spin explosions while allowing subtle physical hit tilt
     this.matter.body.setInertia(body, body.inertia * 2.4);
 
-    const weaponSprite = this.add.image(x, y, `weapon_${weaponId}`).setScale(0.64).setDepth(18);
+    const weaponSprite = this.add.image(x, y, `weapon_${weaponId}`).setScale(0.78).setDepth(18);
     const eyesSprite = this.add
       .image(x, y - 12, 'eyes_normal')
       .setScale(0.6)
@@ -2629,10 +2629,14 @@ export class ArenaScene extends Phaser.Scene {
     f.shadowSprite.setPosition(bx + 5, by + 6).setAngle(bAngle);
 
     // 360-degree upright weapon rotation aligned 1:1 with aimAngle
-    const hold = WEAPON_ICON_HOLD[f.weaponId] ?? 0;
+    // The weapon sits in the fighter's hands: pushed out along the aim
+    // direction, and dropped a few pixels perpendicular to it so the barrel
+    // never paints over the visor.
+    const hold = WEAPON_ICON_HOLD[f.weaponId] ?? 9;
+    const handDrop = 6;
     f.weaponSprite.setPosition(
       bx + Math.cos(f.aimAngle) * hold,
-      by + Math.sin(f.aimAngle) * hold
+      by + Math.sin(f.aimAngle) * hold + handDrop
     );
     f.weaponSprite.setFlipX(false);
     f.weaponSprite.setFlipY(Math.cos(f.aimAngle) < 0);

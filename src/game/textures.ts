@@ -39,6 +39,57 @@ function drawOutlinedRect(
   ctx.fillRect(x + border, y + border, w - border * 2, h - border * 2);
 }
 
+/**
+ * Pixel-art sprite renderer.
+ *
+ * `rows` is a character grid, one character per art pixel; `palette` maps each
+ * character to a colour. Every sprite gets a 1-pixel black outline generated
+ * automatically so weapons keep the chunky, hand-placed read of the rest of the
+ * game instead of smooth vector shapes.
+ */
+function drawPixelSprite(
+  ctx: CanvasRenderingContext2D,
+  rows: string[],
+  palette: Record<string, string>,
+  cell: number,
+  offsetX = 0,
+  offsetY = 0
+): void {
+  const height = rows.length;
+  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  const at = (x: number, y: number): string => {
+    if (y < 0 || y >= height || x < 0 || x >= rows[y].length) return '.';
+    return rows[y][x];
+  };
+
+  // Pass 1: outline every filled pixel's empty 8-neighbourhood with black.
+  ctx.fillStyle = '#05070a';
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (at(x, y) === '.') continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          if (at(x + dx, y + dy) !== '.') continue;
+          ctx.fillRect(offsetX + (x + dx) * cell, offsetY + (y + dy) * cell, cell, cell);
+        }
+      }
+    }
+  }
+
+  // Pass 2: the art itself, one flat colour per pixel (no gradients).
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const ch = at(x, y);
+      if (ch === '.') continue;
+      const color = palette[ch];
+      if (!color) continue;
+      ctx.fillStyle = color;
+      ctx.fillRect(offsetX + x * cell, offsetY + y * cell, cell, cell);
+    }
+  }
+}
+
 function drawPlayerBody(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -184,188 +235,237 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     ctx.fillRect(36, 34, 3, 16);
   });
 
-  // --- WEAPON ICONS (12) ---
-  // 1. Cage Launcher icon
-  makeCanvas(scene, 'weapon_cage', 28, 28, (ctx, w, h) => {
-    drawOutlinedRect(ctx, 0, 0, w, h, '#8c5a2b', 2);
-    ctx.fillStyle = '#3b2410';
-    ctx.fillRect(4, 4, w - 8, h - 8);
-    ctx.fillStyle = '#b97b42';
-    ctx.fillRect(7, 3, 3, h - 6);
-    ctx.fillRect(13, 3, 3, h - 6);
-    ctx.fillRect(19, 3, 3, h - 6);
-  });
+  // --- WEAPON SPRITES (12) - hand-placed pixel art -------------------------
+  // Each sprite is a character grid at 2 design px per art pixel, so the
+  // silhouette stays chunky and readable when the fighter holds it.
+  const WEAPONS: Array<{
+    id: string;
+    palette: Record<string, string>;
+    rows: string[];
+  }> = [
+    {
+      // 1. Duelist Sidearm - stubby revolver with a fat cylinder
+      id: 'handgun',
+      palette: { d: '#3a4250', m: '#7c8794', l: '#c3ccd6', a: '#2ff2ff', b: '#ffffff' },
+      rows: [
+        '.............',
+        '...#######...',
+        '..#lllllm##..',
+        '..#mmmmmmmmma',
+        '..##m####....',
+        '...#dm#......',
+        '...#dm#......',
+        '...#dd#......',
+        '....##.......',
+      ],
+    },
+    {
+      // 2. Rattle SMG - boxy receiver, stubby barrel, long magazine
+      id: 'smg',
+      palette: { d: '#453f33', m: '#8a8272', l: '#c3b9a4', a: '#ffd23f', b: '#fff6c2' },
+      rows: [
+        '.................',
+        '....#######......',
+        '...#llllmmm##....',
+        '..#mmmmmmmmmm####',
+        '..#mmammmmmmmmaa#',
+        '..#mm#########...',
+        '...#dm#..........',
+        '...#dm#..........',
+        '...#dd#..........',
+        '....##...........',
+      ],
+    },
+    {
+      // 3. Rail Sniper - scope, thin receiver, very long rail barrel
+      id: 'sniper',
+      palette: { d: '#33454f', m: '#6b8492', l: '#b3ccd6', a: '#39e0d6', b: '#e8fffd' },
+      rows: [
+        '.........................',
+        '......####...............',
+        '.....#bllb#....##########',
+        '...#mmmmmmmm##mbblllllml#',
+        '..#mmmmmmmmmmmmm#########',
+        '...#mmmmm######..........',
+        '....#aa##................',
+        '....#aa#.................',
+        '.....###.................',
+      ],
+    },
+    {
+      // 4. Burner - fuel tank, hose, fat nozzle, pilot flame
+      id: 'flamethrower',
+      palette: { d: '#5a331c', m: '#b06a34', l: '#e0a066', a: '#ff7b1c', b: '#ffe066' },
+      rows: [
+        '.....................',
+        '....######...........',
+        '...#mllllm#..........',
+        '..#maaaaaam#..#####..',
+        '..#maddddam##mmmmmm##',
+        '..#mabbbam#mmmmmmmmmb',
+        '..#maddddam##mmmmmm##',
+        '...#mllllm#..#####...',
+        '....######...........',
+        '.....................',
+      ],
+    },
+    {
+      // 5. Bouncy Plasma - open ring cradle holding a live orb
+      id: 'plasma',
+      palette: { d: '#1e5a26', m: '#41a04a', l: '#7fd688', a: '#40ef40', b: '#f0fff0' },
+      rows: [
+        '.............',
+        '....#####....',
+        '...#mllmm#...',
+        '..#mm####mm#.',
+        '..#m#bbbb#m#.',
+        '.#mm#baab#mm#',
+        '.#mm#baab#mm#',
+        '.#mm#bbbb#mm#',
+        '..#m#bbbb#m#.',
+        '..#mm####mm#.',
+        '...#mllmm#...',
+        '....#####....',
+        '.............',
+      ],
+    },
+    {
+      // 6. Boulder Cannon - squat barrel with a rock loaded in the mouth
+      id: 'boulder',
+      palette: { d: '#3a4046', m: '#8e979e', l: '#ced6db', a: '#8b9499', b: '#ffffff' },
+      rows: [
+        '..............',
+        '........#lll#.',
+        '.......#lllll#',
+        '.......#lmlml#',
+        '.......#lllll#',
+        '........#lll#.',
+        '..#########...',
+        '.#mmllllmm#...',
+        '.#mmmmmmmm#...',
+        '.#mmmmmmmm#...',
+        '..#########...',
+        '...#mm#.......',
+        '...#dd#.......',
+        '....##........',
+      ],
+    },
+    {
+      // 7. Grand Piano - lid, body, keyboard, legs
+      id: 'piano',
+      palette: { d: '#1a1f26', m: '#3d4552', l: '#707c8f', a: '#f4f4f4', b: '#ffffff' },
+      rows: [
+        '.................',
+        '....##########...',
+        '...#llllllllll#..',
+        '..#llllllllllm#..',
+        '..#m###########..',
+        '..#mmmmmmmm####..',
+        '..#mm##########..',
+        '..#m#ababababa#..',
+        '..#mm##########..',
+        '...#mm#..........',
+        '...#mm#..........',
+        '....##...........',
+        '.................',
+      ],
+    },
+    {
+      // 8. Cage Launcher - frame rails with a cage round seated on top
+      id: 'cage',
+      palette: { d: '#5a3a1c', m: '#b07a42', l: '#dcae74', a: '#ffe0b0', b: '#fff6e0' },
+      rows: [
+        '..............',
+        '.....#####....',
+        '....#mlllm#...',
+        '...#m######m#.',
+        '...#m#dada#m#.',
+        '...#m#dada#m#.',
+        '...#m#dada#m#.',
+        '...#m######m#.',
+        '...#mmmllmm#..',
+        '...#mm####mm#.',
+        '...#mm#..#mm#.',
+        '...###....###.',
+        '..............',
+        '..............',
+      ],
+    },
+    {
+      // 9. Jet Arrow - swept fin, long body, cyan exhaust
+      id: 'jet',
+      palette: { d: '#1c5666', m: '#49a3b8', l: '#8fd8e6', a: '#2cf2ff', b: '#ffffff' },
+      rows: [
+        '................',
+        '........#.......',
+        '........##......',
+        '........###.....',
+        '.a#mmmmmmmm#####',
+        'aa#mmmmmmmmmmmmm',
+        '.a#mmmmmmmm#####',
+        '........###.....',
+        '........##......',
+        '........#.......',
+        '................',
+      ],
+    },
+    {
+      // 10. Laser Cannon - coil rings, glowing emitter at the muzzle
+      id: 'laser',
+      palette: { d: '#1b4a60', m: '#4891b0', l: '#9fd4e8', a: '#2cf2ff', b: '#ffffff' },
+      rows: [
+        '...................',
+        '...................',
+        '...########........',
+        '..#l#l#l#l#####aa##',
+        '..#mmmmmmmmmmmmmab#',
+        '..#l#l#l#l#####aa##',
+        '...########........',
+        '...................',
+        '...................',
+      ],
+    },
+    {
+      // 11. Rocket Launcher - fat tube, hazard bands, conical warhead
+      id: 'rocket',
+      palette: { d: '#43451f', m: '#8f9450', l: '#ccd184', a: '#ff7b1c', b: '#ffe633' },
+      rows: [
+        '....................',
+        '....................',
+        '..##############....',
+        '.#mmllmmmmmmmmm#####',
+        '.#maammaammaammmabb#',
+        '.#mmllmmmmmmmmm#####',
+        '..##############....',
+        '....................',
+        '....................',
+      ],
+    },
+    {
+      // 12. Crystal Staff - wooden shaft with a floating shard
+      id: 'staff',
+      palette: { d: '#3f2713', m: '#a06430', l: '#d8a26a', a: '#2ef6ff', b: '#ffffff' },
+      rows: [
+        '......................',
+        '......................',
+        '...############..###..',
+        '..#mllmmmmmmmm#.#bbb#.',
+        '..#mmm#########.#bab#.',
+        '..#mllmmmmmmmm#.#bbb#.',
+        '...############..###..',
+        '......................',
+        '......................',
+      ],
+    },
+  ];
 
-  // 2. Boulder Cannon icon
-  makeCanvas(scene, 'weapon_boulder', 28, 28, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.beginPath();
-    ctx.arc(14, 14, 13, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#8b9499';
-    ctx.beginPath();
-    ctx.arc(14, 14, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#b6bfc4';
-    ctx.beginPath();
-    ctx.arc(11, 11, 4, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  // 3. Bouncy Plasma icon
-  makeCanvas(scene, 'weapon_plasma', 26, 26, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.beginPath();
-    ctx.arc(13, 13, 12, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#47e847';
-    ctx.beginPath();
-    ctx.arc(13, 13, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#c4ffc4';
-    ctx.beginPath();
-    ctx.arc(10, 10, 3, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  // 4. Jet Arrow icon
-  makeCanvas(scene, 'weapon_jet', 32, 22, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 6, 18, 10);
-    ctx.beginPath();
-    ctx.moveTo(14, 0);
-    ctx.lineTo(32, 11);
-    ctx.lineTo(14, 22);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#2cf2ff';
-    ctx.fillRect(2, 8, 15, 6);
-    ctx.beginPath();
-    ctx.moveTo(16, 4);
-    ctx.lineTo(28, 11);
-    ctx.lineTo(16, 18);
-    ctx.closePath();
-    ctx.fill();
-  });
-
-  // 5. Sniper Rifle
-  makeCanvas(scene, 'weapon_sniper', 50, 18, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 7, 10, 8); // stock
-    ctx.fillRect(8, 6, 20, 6); // body
-    ctx.fillRect(28, 7, 22, 4); // long barrel
-    ctx.fillRect(14, 1, 12, 5); // scope
-    ctx.fillStyle = '#383e42';
-    ctx.fillRect(10, 7, 16, 3);
-    ctx.fillRect(16, 2, 8, 3);
-  });
-
-  // 6. Submachine Gun (SMG)
-  makeCanvas(scene, 'weapon_smg', 34, 20, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 4, 22, 7);
-    ctx.fillRect(24, 5, 10, 4);
-    ctx.fillRect(6, 11, 5, 8);
-    ctx.fillRect(16, 11, 4, 9);
-    ctx.fillStyle = '#3b4045';
-    ctx.fillRect(4, 5, 18, 4);
-  });
-
-  // 7. Flamethrower (green-accented black rifle)
-  makeCanvas(scene, 'weapon_flamethrower', 42, 20, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 6, 26, 9);
-    ctx.fillRect(28, 8, 12, 5);
-    ctx.fillRect(36, 6, 5, 9);
-    ctx.fillStyle = '#36c94f';
-    ctx.fillRect(6, 8, 16, 5);
-    ctx.fillStyle = '#ff8822';
-    ctx.fillRect(38, 8, 3, 5);
-  });
-
-  // 8. Grand Piano Launcher icon
-  makeCanvas(scene, 'weapon_piano', 34, 26, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.beginPath();
-    ctx.moveTo(2, 22);
-    ctx.lineTo(2, 4);
-    ctx.quadraticCurveTo(16, 0, 22, 10);
-    ctx.lineTo(32, 12);
-    ctx.lineTo(32, 22);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#222629';
-    ctx.fillRect(5, 6, 14, 10);
-    // White keys
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(4, 17, 26, 4);
-    ctx.fillStyle = '#000000';
-    for (let kx = 7; kx < 28; kx += 4) {
-      ctx.fillRect(kx, 17, 2, 2);
-    }
-  });
-
-  // 9. Handgun
-  makeCanvas(scene, 'weapon_handgun', 26, 18, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 2, 22, 8);
-    ctx.fillRect(3, 9, 8, 9);
-    ctx.fillStyle = '#8b9499';
-    ctx.fillRect(4, 4, 18, 4);
-    ctx.fillStyle = '#3c4043';
-    ctx.fillRect(5, 10, 4, 6);
-  });
-
-  // 10. Laser Cannon
-  makeCanvas(scene, 'weapon_laser', 38, 18, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 3, 28, 12);
-    ctx.fillRect(30, 5, 8, 8);
-    ctx.fillStyle = '#4e5f6b';
-    ctx.fillRect(4, 5, 24, 8);
-    ctx.fillStyle = '#2ff5ff';
-    ctx.fillRect(8, 7, 18, 4);
-    ctx.fillRect(32, 6, 4, 6);
-  });
-
-  // 11. Rocket Launcher
-  makeCanvas(scene, 'weapon_rocket', 40, 18, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 4, 26, 10);
-    ctx.fillRect(26, 3, 8, 12);
-    ctx.fillStyle = '#3a8c47';
-    ctx.fillRect(4, 6, 22, 6);
-    // Red-tipped white missile peeking out
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(28, 6, 6, 6);
-    ctx.fillStyle = '#ee3b3b';
-    ctx.fillRect(34, 6, 5, 6);
-  });
-
-  // 12. Crystal Staff
-  makeCanvas(scene, 'weapon_staff', 44, 18, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 6, 32, 6);
-    ctx.fillStyle = '#8a5229';
-    ctx.fillRect(2, 7, 28, 4);
-    // Glowing cyan gem
-    ctx.fillStyle = '#000000';
-    ctx.beginPath();
-    ctx.moveTo(30, 9);
-    ctx.lineTo(37, 1);
-    ctx.lineTo(44, 9);
-    ctx.lineTo(37, 17);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#2ef6ff';
-    ctx.beginPath();
-    ctx.moveTo(32, 9);
-    ctx.lineTo(37, 3);
-    ctx.lineTo(42, 9);
-    ctx.lineTo(37, 15);
-    ctx.closePath();
-    ctx.fill();
-  });
+  for (const weapon of WEAPONS) {
+    const cell = 2;
+    const cols = weapon.rows.reduce((max, row) => Math.max(max, row.length), 0);
+    makeCanvas(scene, `weapon_${weapon.id}`, cols * cell, weapon.rows.length * cell, (ctx) => {
+      drawPixelSprite(ctx, weapon.rows, weapon.palette, cell);
+    });
+  }
 
   // --- PROJECTILES & PROPS ---
   makeCanvas(scene, 'proj_cage', 48, 48, (ctx, w, h) => {

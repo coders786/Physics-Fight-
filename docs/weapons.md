@@ -73,3 +73,29 @@ dash-spamming. The HUD tagline under each HP bar shows the live rate
 Guardrails in `src/game/rules.test.ts`: regen stays inside 20–34 /s, delay
 inside 90–280 ms, drain margin inside 1.15–1.45, full refill inside 2.9–4.9 s,
 and `discharge > idleRegen` for every weapon (no infinite ammo).
+
+## Sprite art
+
+Every weapon sprite is hand-placed pixel art, not vector shapes: each one is a
+character grid in `src/game/textures.ts` (`WEAPONS` table) rendered by
+`drawPixelSprite()` at 2 design px per art pixel, with an automatic 1-pixel
+black outline. Silhouettes are chosen to be readable at gameplay size
+(~30-60 px wide, held at `0.78` scale):
+
+| Weapon | Silhouette |
+| --- | --- |
+| Duelist Sidearm | Stubby pistol: slide, trigger frame, cyan muzzle |
+| Rattle SMG | Boxy receiver, stub barrel, long magazine, wood stock |
+| Rail Sniper | Scope block, thin receiver, very long rail barrel |
+| Burner | Banded fuel tank, hose, fat nozzle with pilot spark |
+| Bouncy Plasma | Open ring cradle holding a live green orb |
+| Boulder Cannon | Chunky barrel with a round rock loaded above the muzzle |
+| Grand Piano | Lid, body, keyboard, three legs |
+| Cage Launcher | Frame rails with a barred cage seated on top |
+| Jet Arrow | Dart body, swept fins, cyan thruster at the tail |
+| Laser Cannon | Coil rings along a barrel, bright emitter lens |
+| Rocket Launcher | Fat tube, hazard bands, conical warhead |
+| Crystal Staff | Wooden shaft ending in a floating cyan shard |
+
+The held sprite is drawn 9 px along the aim direction (13-14 px for compact
+kit) and 6 px lower, so the barrel never paints over the fighter's visor.
