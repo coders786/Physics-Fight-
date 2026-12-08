@@ -419,6 +419,34 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     ctx.fill();
   });
 
+  // Crystal Staff round: a shard, visually distinct from the plasma orb.
+  makeCanvas(scene, 'proj_crystal', 24, 24, (ctx) => {
+    ctx.fillStyle = '#000000';
+    ctx.beginPath();
+    ctx.moveTo(12, 1);
+    ctx.lineTo(23, 12);
+    ctx.lineTo(12, 23);
+    ctx.lineTo(1, 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#39e0d6';
+    ctx.beginPath();
+    ctx.moveTo(12, 4);
+    ctx.lineTo(20, 12);
+    ctx.lineTo(12, 20);
+    ctx.lineTo(4, 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#e8fffd';
+    ctx.beginPath();
+    ctx.moveTo(12, 6);
+    ctx.lineTo(15, 11);
+    ctx.lineTo(12, 13);
+    ctx.lineTo(9, 11);
+    ctx.closePath();
+    ctx.fill();
+  });
+
   makeCanvas(scene, 'proj_handgun', 16, 12, (ctx) => {
     ctx.fillStyle = '#2ff2ff';
     ctx.fillRect(0, 0, 16, 12);

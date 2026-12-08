@@ -53,6 +53,17 @@ test('all 12 weapons and 10 arenas are defined cleanly and DPS/weights/energy ar
   }
 });
 
+test('every weapon has its own firing archetype (no shared mechanics)', () => {
+  const archetypes = ALL_WEAPON_IDS.map((id) => WEAPON_SPECS[id].archetype);
+  assert.equal(new Set(archetypes).size, ALL_WEAPON_IDS.length);
+  for (const id of ALL_WEAPON_IDS) {
+    const spec = WEAPON_SPECS[id];
+    assert.ok(spec.tagline.length > 0, `${id} needs a HUD tagline`);
+    assert.ok(spec.tagline.length <= 18, `${id} tagline too long for the HUD`);
+    assert.ok(spec.name.length > 0, `${id} needs a display name`);
+  }
+});
+
 test('arena #5, #6, #9 exact structural counts match blueprints', () => {
   const arena5 = ARENAS[4];
   assert.equal(arena5.hasSnowWeather, true);

@@ -129,6 +129,8 @@ interface Fighter {
   burnTickMs: number;
   cagedMs: number;
   fireCooldownMs: number;
+  /** SMG spray accuracy bloom (0 = laser-steady trigger, 1 = fully sprayed). */
+  bloom: number;
   groundedFrames: number;
   surfaceKind: SurfaceKind;
   groundNormalY: number;
@@ -158,14 +160,41 @@ interface Fighter {
 interface Projectile {
   sprite: Phaser.Physics.Matter.Image;
   ownerId: 1 | 2;
-  kind: 'cage' | 'boulder' | 'plasma' | 'sniper' | 'smg' | 'handgun' | 'rocket' | 'piano';
+  kind:
+    | 'cage'
+    | 'boulder'
+    | 'plasma'
+    | 'sniper'
+    | 'smg'
+    | 'handgun'
+    | 'rocket'
+    | 'piano'
+    | 'staff';
   damage: number;
   knockback: number;
   prevX: number;
   prevY: number;
   ttlMs: number;
   armDelayMs: number;
+  /** Rail rounds keep flying after this many more penetrations. */
+  pierceLeft: number;
+  /** Crystal staff round steers toward the opponent. */
+  homing: boolean;
+  /** Ricochet charge counter (each level adds speed and damage). */
+  bounces: number;
+  /** Bodies already damaged by a piercing round. */
+  hitIds: Set<number>;
   destroyed: boolean;
+}
+
+interface BeamHazard {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  ms: number;
+  ownerId: 1 | 2;
+  hitIds: Set<number>;
 }
 
 interface FlameSlot {
@@ -221,6 +250,7 @@ export class ArenaScene extends Phaser.Scene {
   private flameCursor = 0;
   private beamGfx!: Phaser.GameObjects.Graphics;
   private beamAlpha = 0;
+  private beamHazards: BeamHazard[] = [];
   private aimGfx!: Phaser.GameObjects.Graphics;
 
   // Batched snow typed arrays
@@ -235,6 +265,10 @@ export class ArenaScene extends Phaser.Scene {
   private lastDatasetKey = '';
   private p1ScoreText!: Phaser.GameObjects.Text;
   private p2ScoreText!: Phaser.GameObjects.Text;
+  private p1WeaponName!: Phaser.GameObjects.Text;
+  private p2WeaponName!: Phaser.GameObjects.Text;
+  private p1WeaponTag!: Phaser.GameObjects.Text;
+  private p2WeaponTag!: Phaser.GameObjects.Text;
   private badgeContainer?: Phaser.GameObjects.Container;
   /** HUD layout in world units, derived from the visible viewport each resize. */
   private ui = {
@@ -863,6 +897,7 @@ export class ArenaScene extends Phaser.Scene {
       shieldMs: 0,
       burnMs: 0,
       burnTickMs: 0,
+      bloom: 0,
       cagedMs: 0,
       fireCooldownMs: 250,
       groundedFrames: 0,
@@ -927,6 +962,15 @@ export class ArenaScene extends Phaser.Scene {
       this.p1ScoreText.setScale(unit).setPosition(this.ui.left + margin + stackW + 74 * unit, this.ui.top + margin + 12 * unit);
       this.p2ScoreText.setScale(unit).setPosition(this.ui.right - margin - stackW - 74 * unit, this.ui.top + margin + 12 * unit);
     }
+    if (this.p1WeaponName) {
+      const labelY = this.ui.top + margin + this.ui.hpH + this.ui.energyH + pad * 3 + 12 * unit;
+      const labelX1 = this.ui.left + margin + pad;
+      const labelX2 = this.ui.right - margin - pad;
+      this.p1WeaponName.setScale(unit).setPosition(labelX1, labelY);
+      this.p1WeaponTag.setScale(unit).setPosition(labelX1, labelY + 14 * unit);
+      this.p2WeaponName.setScale(unit).setPosition(labelX2, labelY);
+      this.p2WeaponTag.setScale(unit).setPosition(labelX2, labelY + 14 * unit);
+    }
     if (this.badgeContainer) {
       this.badgeContainer.setPosition(view.left + view.width / 2, view.top + 72 * scale);
       this.badgeContainer.setScale(scale);
@@ -951,6 +995,39 @@ export class ArenaScene extends Phaser.Scene {
       color: COLORS.P2_SCORE_HEX,
       shadowOffset: 4,
       strokeThickness: 7,
+    }).setDepth(401);
+
+    // Weapon identity readout: every weapon plays differently, so the HUD
+    // spells out which mechanic the player is holding.
+    const p1Spec = WEAPON_SPECS[this.p1.weaponId];
+    const p2Spec = WEAPON_SPECS[this.p2.weaponId];
+    this.p1WeaponName = createPixelText(this, 0, 0, p1Spec.name.toUpperCase(), {
+      fontSize: 13,
+      color: COLORS.P1_SCORE_HEX,
+      shadowOffset: 2,
+      strokeThickness: 4,
+      originX: 0,
+    }).setDepth(401);
+    this.p2WeaponName = createPixelText(this, 0, 0, p2Spec.name.toUpperCase(), {
+      fontSize: 13,
+      color: COLORS.P2_SCORE_HEX,
+      shadowOffset: 2,
+      strokeThickness: 4,
+      originX: 1,
+    }).setDepth(401);
+    this.p1WeaponTag = createPixelText(this, 0, 0, p1Spec.tagline, {
+      fontSize: 10,
+      color: '#bfe6df',
+      shadowOffset: 2,
+      strokeThickness: 3,
+      originX: 0,
+    }).setDepth(401);
+    this.p2WeaponTag = createPixelText(this, 0, 0, p2Spec.tagline, {
+      fontSize: 10,
+      color: '#bfe6df',
+      shadowOffset: 2,
+      strokeThickness: 3,
+      originX: 1,
     }).setDepth(401);
 
     // Match-start arena classification badge (Grounded vs Abyss)
@@ -1429,6 +1506,23 @@ export class ArenaScene extends Phaser.Scene {
         return;
       }
 
+      // Rail rounds punch straight through a body and keep going.
+      if (proj.pierceLeft > 0) {
+        if (proj.hitIds.has(other.id)) return;
+        proj.hitIds.add(other.id);
+        proj.pierceLeft -= 1;
+        const px = speed60 > 0.1 ? projBody.velocity.x / speed60 : 1;
+        const py = speed60 > 0.1 ? projBody.velocity.y / speed60 : -0.2;
+        this.applyHitToFighter(
+          hitFighter,
+          proj.damage,
+          px * proj.knockback,
+          (py - 0.25) * proj.knockback
+        );
+        this.spawnBurst(proj.sprite.x, proj.sprite.y, 0xffe442, 5);
+        return;
+      }
+
       const dirX = projBody.velocity.x >= 0 ? 1 : -1;
       const vxNorm = speed60 > 0.1 ? projBody.velocity.x / speed60 : dirX;
       const vyNorm = speed60 > 0.1 ? projBody.velocity.y / speed60 : -0.2;
@@ -1468,6 +1562,20 @@ export class ArenaScene extends Phaser.Scene {
         this.detonateRocket(proj);
         return;
       }
+      // Rail rounds drill through cover without stopping.
+      if (proj.pierceLeft > 0) {
+        if (proj.hitIds.has(other.id)) return;
+        proj.hitIds.add(other.id);
+        proj.pierceLeft -= 1;
+        this.damageBlock(
+          hitBlock,
+          34,
+          projBody.velocity.x * 0.004,
+          projBody.velocity.y * 0.004
+        );
+        this.spawnBurst(proj.sprite.x, proj.sprite.y, 0xffe442, 5);
+        return;
+      }
       if (proj.kind === 'plasma') {
         sound.bounce();
         this.damageBlock(
@@ -1476,6 +1584,7 @@ export class ArenaScene extends Phaser.Scene {
           (projBody.velocity.x) * 0.004,
           (projBody.velocity.y) * 0.004
         );
+        this.chargeRicochet(proj);
         return;
       }
       if (proj.kind === 'boulder' || proj.kind === 'piano') {
@@ -1549,7 +1658,10 @@ export class ArenaScene extends Phaser.Scene {
       if (proj.kind === 'rocket') {
         this.detonateRocket(proj);
       } else if (proj.kind === 'plasma' || proj.kind === 'boulder' || proj.kind === 'piano' || proj.kind === 'cage') {
-        if (proj.kind === 'plasma') sound.bounce();
+        if (proj.kind === 'plasma') {
+          sound.bounce();
+          this.chargeRicochet(proj);
+        }
       } else {
         this.spawnBurst(
           proj.sprite.x,
@@ -1807,9 +1919,6 @@ export class ArenaScene extends Phaser.Scene {
           nx * 0.105 * falloff,
           (ny - 0.3) * 0.105 * falloff
         );
-        if (f.id !== proj.ownerId && coverMod > 0.5) {
-          f.burnMs = BURN_DURATION_MS;
-        }
       }
     }
   }
@@ -2141,6 +2250,7 @@ export class ArenaScene extends Phaser.Scene {
     f.groundedFrames = isGrounded ? 3 : 0;
 
     if (f.fireCooldownMs > 0) f.fireCooldownMs -= dtMs;
+    if (f.bloom > 0) f.bloom = Math.max(0, f.bloom - dtMs / 1100);
     if (f.dashCooldownMs > 0) f.dashCooldownMs -= dtMs;
     if (f.dashActiveMs > 0) f.dashActiveMs -= dtMs;
     if (f.knockbackMs > 0) f.knockbackMs -= dtMs;
@@ -2460,7 +2570,7 @@ export class ArenaScene extends Phaser.Scene {
       });
       f.aimAngle = f.aimState.angle;
 
-      const autoFire = f.weaponId === 'smg' || f.weaponId === 'flamethrower';
+      const autoFire = WEAPON_SPECS[f.weaponId].auto === true;
       if (
         (autoFire ? input.shootHeld : input.shootJust || input.shootHeld) &&
         f.fireCooldownMs <= 0
@@ -2596,61 +2706,52 @@ export class ArenaScene extends Phaser.Scene {
       });
     }
 
-    switch (f.weaponId) {
-      case 'handgun':
+    switch (spec.archetype) {
+      // ---------------------------------------------------------------- burst
+      case 'burst': {
+        // Duelist Sidearm: one trigger pull = three pinpoint rounds.
         sound.shotLight();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 11);
-        this.spawnProjectile(
-          f,
-          'handgun',
-          muzzleX,
-          muzzleY,
-          dirX * 14.5,
-          dirY * 14.5,
-          {
-            tex: 'proj_handgun',
-            w: 18,
-            h: 12,
-            bodyW: 12,
-            bodyH: 8,
-            restitution: 0.1,
-            ignoreGravity: true,
-          }
-        );
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 10);
+        const perRound = spec.damage / 3;
+        for (let i = 0; i < 3; i++) {
+          const roundAngle = f.aimAngle + (i - 1) * 0.014;
+          this.spawnProjectile(
+            f,
+            'handgun',
+            muzzleX,
+            muzzleY,
+            Math.cos(roundAngle) * 16.5,
+            Math.sin(roundAngle) * 16.5,
+            {
+              tex: 'proj_handgun',
+              w: 18,
+              h: 12,
+              bodyW: 12,
+              bodyH: 8,
+              restitution: 0.1,
+              ignoreGravity: true,
+              damage: perRound,
+            }
+          );
+        }
         break;
+      }
 
-      case 'sniper':
-        sound.shotHeavy();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 15);
-        this.spawnProjectile(
-          f,
-          'sniper',
-          muzzleX,
-          muzzleY,
-          dirX * 26,
-          dirY * 26,
-          {
-            tex: 'proj_sniper',
-            w: 28,
-            h: 8,
-            bodyW: 24,
-            bodyH: 6,
-            restitution: 0.05,
-            ignoreGravity: true,
-          }
-        );
-        break;
-
-      case 'smg':
+      // ---------------------------------------------------------------- spray
+      case 'spray': {
+        // Rattle SMG: cheap rounds, accuracy falls apart while you hold fire.
         sound.shotLight();
         this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 8);
+        const bloomRad = 0.018 + f.bloom * 0.2;
+        const sprayAngle = f.aimAngle + Phaser.Math.FloatBetween(-bloomRad, bloomRad);
+        f.bloom = Math.min(1, f.bloom + 0.17);
         this.spawnProjectile(
           f,
           'smg',
           muzzleX,
           muzzleY,
-          (dirX * 18.5 + (Math.random() - 0.5) * 1.2),
-          (dirY * 18.5 + (Math.random() - 0.5) * 1.2),
+          Math.cos(sprayAngle) * 18.5,
+          Math.sin(sprayAngle) * 18.5,
           {
             tex: 'proj_smg',
             w: 13,
@@ -2662,84 +2763,30 @@ export class ArenaScene extends Phaser.Scene {
           }
         );
         break;
+      }
 
-      case 'cage':
+      // ----------------------------------------------------------------- rail
+      case 'rail': {
+        // Rail Sniper: hypervelocity slug that drills through cover and a body.
         sound.shotHeavy();
-        this.spawnProjectile(
-          f,
-          'cage',
-          muzzleX,
-          muzzleY,
-          dirX * 12,
-          dirY * 12 + lobLift,
-          {
-            tex: 'proj_cage',
-            w: 48,
-            h: 48,
-            bodyW: 44,
-            bodyH: 44,
-            restitution: 0.35,
-            angularVel: f.facing * 0.15 * STEP_VEL_SCALE,
-          }
-        );
-        break;
-
-      case 'boulder':
-        sound.shotHeavy();
-        this.spawnProjectile(
-          f,
-          'boulder',
-          muzzleX,
-          muzzleY,
-          dirX * 11.2,
-          dirY * 11.2 + lobLift,
-          {
-            tex: 'proj_boulder',
-            w: 40,
-            h: 40,
-            isCircle: true,
-            density: 0.0085,
-            restitution: 0.38,
-            friction: 0.25,
-            ttlMs: 6000,
-          }
-        );
-        break;
-
-      case 'plasma':
-        sound.bounce();
-        this.spawnProjectile(
-          f,
-          'plasma',
-          muzzleX,
-          muzzleY,
-          dirX * 12.2,
-          dirY * 12.2,
-          {
-            tex: 'proj_plasma',
-            w: 28,
-            h: 28,
-            isCircle: true,
-            restitution: 0.92,
-            friction: 0,
-            frictionAir: 0.001,
-            ignoreGravity: true,
-            ttlMs: 4500,
-          }
-        );
-        break;
-
-      case 'jet':
-        sound.dash();
-        f.jetActiveMs = 340;
-        this.matter.body.setVelocity(body, {
-          x: dirX * 16.5,
-          y: (dirY * 15.5 - 3.0),
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 15);
+        this.spawnProjectile(f, 'sniper', muzzleX, muzzleY, dirX * 30, dirY * 30, {
+          tex: 'proj_sniper',
+          w: 30,
+          h: 8,
+          bodyW: 26,
+          bodyH: 6,
+          restitution: 0.05,
+          ignoreGravity: true,
+          pierce: 3,
+          ttlMs: 2400,
         });
-        this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.SHIELD_CYAN, 10);
         break;
+      }
 
-      case 'flamethrower': {
+      // ---------------------------------------------------------------- flame
+      case 'flame': {
+        // Burner: short cone, tiny direct damage, sets the target on fire.
         sound.playNoise(0.06, 0.035, 300);
         const slot = this.flamePool[this.flameCursor];
         this.flameCursor = (this.flameCursor + 1) % FLAME_POOL_SIZE;
@@ -2761,62 +2808,184 @@ export class ArenaScene extends Phaser.Scene {
         break;
       }
 
-      case 'piano':
-        sound.piano();
-        this.spawnProjectile(
-          f,
-          'piano',
-          muzzleX + dirX * 18,
-          muzzleY,
-          dirX * 10.5,
-          dirY * 10.5 + lobLift - 1.0,
-          {
-            tex: 'prop_piano',
-            w: 96,
-            h: 76,
-            bodyW: 80,
-            bodyH: 56,
-            density: 0.014,
-            restitution: 0.15,
-            angularVel: f.facing * 0.08 * STEP_VEL_SCALE,
-            ttlMs: 5500,
-          }
-        );
+      // ------------------------------------------------------------- ricochet
+      case 'ricochet': {
+        // Bouncy Plasma: pinballs around the level and charges up per bounce.
+        sound.bounce();
+        this.spawnProjectile(f, 'plasma', muzzleX, muzzleY, dirX * 12.2, dirY * 12.2, {
+          tex: 'proj_plasma',
+          w: 28,
+          h: 28,
+          isCircle: true,
+          restitution: 0.92,
+          friction: 0,
+          frictionAir: 0.001,
+          ignoreGravity: true,
+          ttlMs: 4500,
+        });
         break;
+      }
 
-      case 'rocket':
+      // --------------------------------------------------------------- roller
+      case 'roller': {
+        // Boulder Cannon: heavy round rock that rolls and grinds through cover.
+        sound.shotHeavy();
+        this.spawnProjectile(f, 'boulder', muzzleX, muzzleY, dirX * 12.4, dirY * 12.4 + lobLift, {
+          tex: 'proj_boulder',
+          w: 40,
+          h: 40,
+          isCircle: true,
+          density: 0.0095,
+          restitution: 0.22,
+          friction: 0.012,
+          frictionAir: 0.0015,
+          ttlMs: 7000,
+          angularVel: f.facing * 0.34 * STEP_VEL_SCALE,
+        });
+        break;
+      }
+
+      // ----------------------------------------------------------------- drop
+      case 'drop': {
+        // Grand Piano: dropped from the ceiling wherever you aimed.
+        sound.piano();
+        const dropX = Phaser.Math.Clamp(muzzleX + dirX * 250, 70, GAME_WIDTH - 70);
+        this.spawnProjectile(f, 'piano', dropX, -90, 0, 2, {
+          tex: 'prop_piano',
+          w: 96,
+          h: 76,
+          bodyW: 80,
+          bodyH: 56,
+          density: 0.016,
+          restitution: 0.08,
+          ttlMs: 6000,
+          angularVel: f.facing * 0.05 * STEP_VEL_SCALE,
+        });
+        break;
+      }
+
+      // ----------------------------------------------------------------- trap
+      case 'trap': {
+        // Cage Launcher: lobbed cage that pins the target in place.
+        sound.shotHeavy();
+        this.spawnProjectile(f, 'cage', muzzleX, muzzleY, dirX * 12.4, dirY * 12.4 - 1.8, {
+          tex: 'proj_cage',
+          w: 44,
+          h: 44,
+          bodyW: 40,
+          bodyH: 40,
+          restitution: 0.3,
+          ttlMs: 5200,
+          angularVel: f.facing * 0.15 * STEP_VEL_SCALE,
+        });
+        break;
+      }
+
+      // --------------------------------------------------------------- thrust
+      case 'thrust': {
+        // Jet Arrow: no projectile - the fighter is the projectile.
+        sound.dash();
+        f.jetActiveMs = 340;
+        this.matter.body.setVelocity(body, {
+          x: dirX * 16.5,
+          y: dirY * 15.5 - 3.0,
+        });
+        this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.SHIELD_CYAN, 10);
+        break;
+      }
+
+      // --------------------------------------------------------------- rocket
+      case 'rocket': {
         sound.shotHeavy();
         this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffaa22, 15);
-        this.spawnProjectile(
-          f,
-          'rocket',
-          muzzleX,
-          muzzleY,
-          dirX * 12.5,
-          dirY * 12.5,
-          {
-            tex: 'proj_rocket',
-            w: 32,
-            h: 13,
-            bodyW: 28,
-            bodyH: 10,
-            restitution: 0,
-            ignoreGravity: true,
-            ttlMs: 4000,
-          }
-        );
+        this.spawnProjectile(f, 'rocket', muzzleX, muzzleY, dirX * 12.5, dirY * 12.5, {
+          tex: 'proj_rocket',
+          w: 32,
+          h: 13,
+          bodyW: 28,
+          bodyH: 10,
+          restitution: 0,
+          ignoreGravity: true,
+          ttlMs: 4000,
+        });
+        // Rocket kick: fire at the floor to launch yourself.
+        if (dirY > 0.25) {
+          this.matter.body.setVelocity(body, {
+            x: body.velocity.x,
+            y: Math.max(-16, body.velocity.y - 10.5 * dirY),
+          });
+          f.jetActiveMs = Math.max(f.jetActiveMs, 110);
+        }
         break;
+      }
 
-      case 'laser':
+      // ----------------------------------------------------------------- beam
+      case 'beam': {
+        // Laser Cannon: instant piercing lance plus a lingering hot wall.
         sound.laser();
-        this.fireBeamWeapon(f, beamStartX, beamStartY, dirX, dirY, spec.damage, spec.knockback, true);
+        this.fireBeamWeapon(f, beamStartX, beamStartY, dirX, dirY, spec.damage, spec.knockback);
         break;
+      }
 
-      case 'staff':
+      // --------------------------------------------------------------- homing
+      case 'homing': {
+        // Crystal Staff: slow crystal that hunts the opponent down.
         sound.laser();
-        this.fireBeamWeapon(f, beamStartX, beamStartY, dirX, dirY, spec.damage, spec.knockback, false);
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, COLORS.SHIELD_CYAN, 12);
+        this.spawnProjectile(f, 'staff', muzzleX, muzzleY, dirX * 9.2, dirY * 9.2, {
+          tex: 'proj_crystal',
+          w: 22,
+          h: 22,
+          isCircle: true,
+          density: 0.002,
+          restitution: 0.4,
+          frictionAir: 0.004,
+          ignoreGravity: true,
+          ttlMs: 1900,
+          homing: true,
+        });
         break;
+      }
     }
+  }
+
+  /** Point-to-segment distance, used by lingering laser beams. */
+  private distanceToSegment(
+    px: number,
+    py: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ): number {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 0.0001) return Math.hypot(px - x1, py - y1);
+    const t = Phaser.Math.Clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
+    return Math.hypot(px - (x1 + dx * t), py - (y1 + dy * t));
+  }
+
+  /**
+   * Charge a ricocheting plasma bolt: each wall bounce makes it faster and
+   * slightly harder-hitting, up to a cap.
+   */
+  private chargeRicochet(proj: Projectile): void {
+    if (proj.bounces >= 8) return;
+    proj.bounces += 1;
+    const body = proj.sprite.body as MatterJS.BodyType;
+    const vx = body.velocity.x;
+    const vy = body.velocity.y;
+    const speed = Math.hypot(vx, vy);
+    if (speed > 0.01) {
+      const charged = Math.min(speed * 1.09, 27);
+      this.matter.body.setVelocity(body, {
+        x: (vx / speed) * charged,
+        y: (vy / speed) * charged,
+      });
+    }
+    proj.damage = Math.min(proj.damage * 1.07, proj.damage * 2);
+    if (proj.bounces >= 3) proj.sprite.setTint(0xffd24a);
   }
 
   private rayDistanceToBox(
@@ -2854,8 +3023,7 @@ export class ArenaScene extends Phaser.Scene {
     dirX: number,
     dirY: number,
     damage: number,
-    knockback: number,
-    isLaser: boolean
+    knockback: number
   ): void {
     this.triggerMuzzleFlash(shooter, startX, startY, COLORS.SHIELD_CYAN, 18);
 
@@ -2872,7 +3040,7 @@ export class ArenaScene extends Phaser.Scene {
     }
 
     // O(N) analytical ray-box intersection against blocks (find closest stone stopper first)
-    const blockDamage = isLaser ? 55 : 42;
+    const blockDamage = 55;
     let stoneStopDist = hitStopDist;
     for (let i = 0; i < this.blocks.length; i++) {
       const tb = this.blocks[i];
@@ -2948,11 +3116,46 @@ export class ArenaScene extends Phaser.Scene {
     this.beamGfx.strokePath();
     this.beamGfx.setAlpha(1).setVisible(true);
     this.beamAlpha = 1;
+
+    // The lance lingers as a short-lived hot wall: anything that walks into it
+    // gets clipped once, which is what makes the Laser Cannon a lane weapon.
+    this.beamHazards.push({
+      x1: startX,
+      y1: startY,
+      x2: endX,
+      y2: endY,
+      ms: 300,
+      ownerId: shooter.id,
+      hitIds: new Set<number>(),
+    });
+    if (this.beamHazards.length > 6) this.beamHazards.shift();
   }
 
   private updateBeam(dtMs: number): void {
+    for (let i = this.beamHazards.length - 1; i >= 0; i--) {
+      const hz = this.beamHazards[i];
+      hz.ms -= dtMs;
+      const target = hz.ownerId === 1 ? this.p2 : this.p1;
+      if (!target.dead && !hz.hitIds.has(target.id)) {
+        const dist = this.distanceToSegment(
+          target.bodySprite.x,
+          target.bodySprite.y,
+          hz.x1,
+          hz.y1,
+          hz.x2,
+          hz.y2
+        );
+        if (dist < PLAYER_SIZE * 0.52) {
+          hz.hitIds.add(target.id);
+          const sign = hz.x2 - hz.x1 >= 0 ? 1 : -1;
+          this.applyHitToFighter(target, 9, sign * 0.052, -0.024);
+          this.spawnBurst(target.bodySprite.x, target.bodySprite.y, COLORS.SHIELD_CYAN, 8);
+        }
+      }
+      if (hz.ms <= 0) this.beamHazards.splice(i, 1);
+    }
     if (this.beamAlpha <= 0) return;
-    this.beamAlpha = Math.max(0, this.beamAlpha - dtMs / 160);
+    this.beamAlpha = Math.max(0, this.beamAlpha - dtMs / 300);
     if (this.beamAlpha <= 0) {
       this.beamGfx.setVisible(false);
     } else {
@@ -2981,6 +3184,12 @@ export class ArenaScene extends Phaser.Scene {
       ignoreGravity?: boolean;
       angularVel?: number;
       ttlMs?: number;
+      /** Override the weapon's per-shot damage (burst splits it across rounds). */
+      damage?: number;
+      /** Extra bodies this round can pierce before it is spent. */
+      pierce?: number;
+      /** Steer toward the opponent every frame. */
+      homing?: boolean;
     }
   ): void {
     const spec = WEAPON_SPECS[owner.weaponId];
@@ -3027,7 +3236,8 @@ export class ArenaScene extends Phaser.Scene {
       kind === 'piano' ||
       kind === 'cage' ||
       kind === 'plasma' ||
-      kind === 'rocket';
+      kind === 'rocket' ||
+      kind === 'staff';
     const maskCats = canHitOwnerAfterArm
       ? [this.catTerrain, enemyCat, ownerCat]
       : [this.catTerrain, enemyCat];
@@ -3038,12 +3248,16 @@ export class ArenaScene extends Phaser.Scene {
       sprite,
       ownerId: owner.id,
       kind,
-      damage: spec.damage,
+      damage: opts.damage ?? spec.damage,
       knockback: spec.knockback,
       prevX: x,
       prevY: y,
       ttlMs: opts.ttlMs ?? 3000,
       armDelayMs: canHitOwnerAfterArm ? 220 : 0,
+      pierceLeft: opts.pierce ?? 0,
+      homing: opts.homing ?? false,
+      bounces: 0,
+      hitIds: new Set<number>(),
       destroyed: false,
     };
     this.projectiles.push(proj);
@@ -3102,6 +3316,35 @@ export class ArenaScene extends Phaser.Scene {
       }
       if (p.armDelayMs > 0) p.armDelayMs -= dtMs;
       p.ttlMs -= dtMs;
+
+      // Crystal Staff: steer the round toward the opponent with a capped turn
+      // rate, so it can be outrun around cover but not simply sidestepped.
+      if (p.homing && !p.destroyed) {
+        const target = p.ownerId === 1 ? this.p2 : this.p1;
+        const hBody = p.sprite.body as MatterJS.BodyType;
+        const dx = target.bodySprite.x - hBody.position.x;
+        const dy = target.bodySprite.y - hBody.position.y;
+        if (!target.dead && Math.hypot(dx, dy) > 4) {
+          const speed = Math.hypot(hBody.velocity.x, hBody.velocity.y) || 9.2;
+          const current = Math.atan2(hBody.velocity.y, hBody.velocity.x);
+          const desired = Math.atan2(dy, dx);
+          const maxTurn = (3.6 * dtMs) / 1000;
+          const turn = Phaser.Math.Clamp(
+            Phaser.Math.Angle.Wrap(desired - current),
+            -maxTurn,
+            maxTurn
+          );
+          const nextAngle = current + turn;
+          this.matter.body.setVelocity(hBody, {
+            x: Math.cos(nextAngle) * speed,
+            y: Math.sin(nextAngle) * speed,
+          });
+          p.sprite.setRotation(nextAngle);
+          if (Math.random() < 0.35) {
+            this.spawnBurst(p.sprite.x, p.sprite.y, COLORS.SHIELD_CYAN, 1);
+          }
+        }
+      }
 
       // Gentle wind nudge on airborne physical projectiles
       if (

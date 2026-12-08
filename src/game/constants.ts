@@ -138,9 +138,36 @@ export type WeaponId =
   | 'rocket'
   | 'staff';
 
+/**
+ * Every weapon has its own firing archetype so no two share a mechanic:
+ * burst (handgun), spray bloom (smg), rail pierce (sniper), cone burn
+ * (flamethrower), ricochet (plasma), ground roller (boulder), overhead drop
+ * (piano), trap (cage), thrust dash (jet), splash + kick (rocket), piercing
+ * beam (laser), homing crystal (staff).
+ */
+export type WeaponArchetype =
+  | 'burst'
+  | 'spray'
+  | 'rail'
+  | 'flame'
+  | 'ricochet'
+  | 'roller'
+  | 'drop'
+  | 'trap'
+  | 'thrust'
+  | 'rocket'
+  | 'beam'
+  | 'homing';
+
 export interface WeaponSpec {
   id: WeaponId;
   name: string;
+  /** Firing mechanic; the scene switches on this, not on the weapon id. */
+  archetype: WeaponArchetype;
+  /** Short gameplay-flavour line surfaced in the HUD. */
+  tagline: string;
+  /** Hold-to-fire. */
+  auto?: boolean;
   cooldownMs: number;
   damage: number;
   knockback: number;
@@ -150,49 +177,39 @@ export interface WeaponSpec {
 }
 
 export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
-  cage: {
-    id: 'cage',
-    name: 'Cage Launcher',
-    cooldownMs: 650,
-    damage: 18,
-    knockback: 0.052,
-    recoil: 0.022,
-    weight: 1.02,
-    energyCost: 20,
-  },
-  boulder: {
-    id: 'boulder',
-    name: 'Boulder Cannon',
-    cooldownMs: 860,
-    damage: 30,
-    knockback: 0.086,
-    recoil: 0.044,
-    weight: 1.08,
-    energyCost: 26,
-  },
-  plasma: {
-    id: 'plasma',
-    name: 'Bouncy Plasma',
-    cooldownMs: 490,
-    damage: 17,
-    knockback: 0.052,
-    recoil: 0.018,
-    weight: 0.96,
+  // Burst: three pinpoint rounds per trigger pull.
+  handgun: {
+    id: 'handgun',
+    name: 'Duelist Sidearm',
+    archetype: 'burst',
+    tagline: 'BURST x3',
+    cooldownMs: 620,
+    damage: 24, // 3 rounds x 8
+    knockback: 0.05,
+    recoil: 0.02,
+    weight: 0.94,
     energyCost: 14,
   },
-  jet: {
-    id: 'jet',
-    name: 'Jet Arrow',
-    cooldownMs: 680,
-    damage: 27,
-    knockback: 0.098,
-    recoil: 0,
-    weight: 0.93,
-    energyCost: 26,
+  // Spray: cheapest bullets, accuracy blooms while the trigger is held.
+  smg: {
+    id: 'smg',
+    name: 'Rattle SMG',
+    archetype: 'spray',
+    tagline: 'SPRAY - BLOOM',
+    auto: true,
+    cooldownMs: 140,
+    damage: 5,
+    knockback: 0.012,
+    recoil: 0.007,
+    weight: 0.95,
+    energyCost: 4.5,
   },
+  // Rail: hypervelocity slug that punches through cover and one fighter.
   sniper: {
     id: 'sniper',
-    name: 'Sniper Rifle',
+    name: 'Rail Sniper',
+    archetype: 'rail',
+    tagline: 'PIERCES COVER',
     cooldownMs: 960,
     damage: 36,
     knockback: 0.08,
@@ -200,49 +217,104 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     weight: 1.06,
     energyCost: 32,
   },
-  smg: {
-    id: 'smg',
-    name: 'SMG',
-    cooldownMs: 140,
-    damage: 5,
-    knockback: 0.012,
-    recoil: 0.007,
-    weight: 0.95,
-    energyCost: 5,
-  },
+  // Flame: only burn source in the game - chip damage plus a damage-over-time.
   flamethrower: {
     id: 'flamethrower',
-    name: 'Flamethrower',
+    name: 'Burner',
+    archetype: 'flame',
+    tagline: 'SETS ALIGHT',
+    auto: true,
     cooldownMs: 90,
-    damage: 3,
-    knockback: 0.006,
+    damage: 2.6,
+    knockback: 0.014,
     recoil: 0.01,
     weight: 1.02,
-    energyCost: 3.5,
+    energyCost: 3.2,
   },
+  // Ricochet: pinballs off the level, gaining speed with every bounce.
+  plasma: {
+    id: 'plasma',
+    name: 'Bouncy Plasma',
+    archetype: 'ricochet',
+    tagline: 'RICOCHET',
+    cooldownMs: 490,
+    damage: 17,
+    knockback: 0.052,
+    recoil: 0.018,
+    weight: 0.96,
+    energyCost: 14,
+  },
+  // Roller: heavy rock that rolls along the floor crushing whatever it touches.
+  boulder: {
+    id: 'boulder',
+    name: 'Boulder Cannon',
+    archetype: 'roller',
+    tagline: 'ROLLS - CRUSHES',
+    cooldownMs: 860,
+    damage: 30,
+    knockback: 0.086,
+    recoil: 0.044,
+    weight: 1.08,
+    energyCost: 26,
+  },
+  // Drop: the piano falls from the sky onto whatever you aim at.
   piano: {
     id: 'piano',
-    name: 'Grand Piano Launcher',
+    name: 'Grand Piano',
+    archetype: 'drop',
+    tagline: 'OVERHEAD DROP',
     cooldownMs: 1120,
     damage: 42,
     knockback: 0.112,
-    recoil: 0.08,
+    recoil: 0.02,
     weight: 1.14,
     energyCost: 42,
   },
-  handgun: {
-    id: 'handgun',
-    name: 'Handgun',
-    cooldownMs: 450,
-    damage: 17,
-    knockback: 0.046,
-    recoil: 0.02,
-    weight: 0.94,
-    energyCost: 12,
+  // Trap: lobs a cage that locks the target in place.
+  cage: {
+    id: 'cage',
+    name: 'Cage Launcher',
+    archetype: 'trap',
+    tagline: 'TRAPS TARGET',
+    cooldownMs: 650,
+    damage: 18,
+    knockback: 0.03,
+    recoil: 0.022,
+    weight: 1.02,
+    energyCost: 20,
   },
+  // Thrust: no projectile - the fighter becomes the weapon.
+  jet: {
+    id: 'jet',
+    name: 'Jet Arrow',
+    archetype: 'thrust',
+    tagline: 'DASH CHARGE',
+    cooldownMs: 680,
+    damage: 27,
+    knockback: 0.098,
+    recoil: 0,
+    weight: 0.93,
+    energyCost: 26,
+  },
+  // Rocket: splash damage plus a launch kick, even straight down.
+  rocket: {
+    id: 'rocket',
+    name: 'Rocket Launcher',
+    archetype: 'rocket',
+    tagline: 'SPLASH - KICK',
+    cooldownMs: 1020,
+    damage: 38,
+    knockback: 0.108,
+    recoil: 0.075,
+    weight: 1.1,
+    energyCost: 38,
+  },
+  // Beam: instant piercing lance that lingers as a damaging wall.
   laser: {
     id: 'laser',
     name: 'Laser Cannon',
+    archetype: 'beam',
+    tagline: 'PIERCE BEAM',
     cooldownMs: 1000,
     damage: 37,
     knockback: 0.092,
@@ -250,23 +322,16 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     weight: 1.06,
     energyCost: 35,
   },
-  rocket: {
-    id: 'rocket',
-    name: 'Rocket Launcher',
-    cooldownMs: 1020,
-    damage: 38,
-    knockback: 0.108,
-    recoil: 0.048,
-    weight: 1.1,
-    energyCost: 38,
-  },
+  // Homing: slow crystal that steers into the opponent.
   staff: {
     id: 'staff',
     name: 'Crystal Staff',
+    archetype: 'homing',
+    tagline: 'HOMING CRYSTAL',
     cooldownMs: 980,
     damage: 36,
     knockback: 0.09,
-    recoil: 0.068,
+    recoil: 0.03,
     weight: 1.0,
     energyCost: 34,
   },
