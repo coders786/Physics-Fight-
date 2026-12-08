@@ -40,6 +40,36 @@ const config: Phaser.Types.Core.GameConfig = {
 const game = new Phaser.Game(config);
 
 /**
+ * Keep a preview pane honest.
+ *
+ * If the HMR socket cannot connect (sandboxed iframe, proxied host), nothing
+ * tells an open tab that the code changed — it keeps rendering the build it was
+ * loaded with, which looks exactly like "my fix did nothing". Polling the dev
+ * server's build stamp over plain HTTP lets the page reload itself instead.
+ */
+if (import.meta.env.DEV) {
+  let knownStamp: string | null = null;
+  const pollBuildStamp = async (): Promise<void> => {
+    try {
+      const res = await fetch('/__build', { cache: 'no-store' });
+      if (res.ok) {
+        const stamp = (await res.text()).trim();
+        if (knownStamp === null) knownStamp = stamp;
+        else if (stamp !== knownStamp) {
+          knownStamp = stamp;
+          window.location.reload();
+          return;
+        }
+      }
+    } catch {
+      // Dev server restarting: try again on the next tick.
+    }
+    window.setTimeout(() => void pollBuildStamp(), 1500);
+  };
+  window.setTimeout(() => void pollBuildStamp(), 1500);
+}
+
+/**
  * Keeps the canvas glued to its container.
  *
  * Phaser only re-sizes on a *window* resize, so a game embedded in a panel,

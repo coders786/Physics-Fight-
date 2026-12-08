@@ -158,17 +158,37 @@ Silhouettes are chosen to be readable at gameplay size (~30-90 px wide):
 
 Each weapon has a **grip** (`WEAPON_HOLD` in `ArenaScene.ts`) expressed as a
 fraction of its own sprite, and the sprite's origin is pinned to that grip. The
-grip is then placed at the fighter's hands — the back of the weapon sits just
-inside the cube's edge, out along the aim direction — so the barrel extends
-forward from the cube instead of the sprite being centred on (and half hidden
-by) it.
+grip is then placed at the fighter's hands — the back of the weapon starts just
+outside the cube's edge, out along the aim direction — so the weapon is carried
+beside the fighter instead of the sprite being centred on (and half hidden by)
+it.
 
-- Guns use the full `0.85` scale; the compact items (piano, boulder, plasma,
-  cage) are drawn at `0.60-0.66` and pushed out a little further so they read as
-  carried objects rather than a second cube.
+- Every weapon is drawn at a **fixed on-screen length** (`WEAPON_DRAWN_WIDTH`),
+  not a fixed texture scale. The fighter cube is 48 px, and the arsenal runs
+  from 46 px (sidearm) to 92 px (sniper), so nothing is ever smaller than the
+  cube carrying it.
+
+  | Weapon | Drawn length | Weapon | Drawn length |
+  | --- | --- | --- | --- |
+  | Duelist Sidearm | 46 px | Grand Piano | 72 px |
+  | Rattle SMG | 60 px | Cage Launcher | 54 px |
+  | Rail Sniper | 92 px | Jet Arrow | 66 px |
+  | Burner | 74 px | Laser Cannon | 84 px |
+  | Bouncy Plasma | 52 px | Rocket Launcher | 82 px |
+  | Boulder Cannon | 58 px | Crystal Staff | 86 px |
+
+  (Scaling by texture instead - `0.6-0.85` of a 24-48 px sprite - is what once
+  made a "grand piano" 36 px wide and the whole arsenal look absent.)
+
+  ![Held piano before and after resizing](img/weapons-sizing.png)
+- The back of every weapon starts 26 px out along the aim line, just past the
+  cube's 24 px half-width, so the sprite is *beside* the fighter instead of
+  painted across its face.
 - The hands hang 14 px to the side of the aim line, growing to 26 px as the aim
   goes vertical, so a rifle aimed at the ceiling is held beside the face rather
-  than over the visor.
+  than over the visor. Tall items are lifted so their bottom edge never drops
+  more than 26 px below the cube's centre - a held piano grazes the floor
+  instead of sinking through it.
 - Muzzle flashes are drawn at the true barrel tip (grip + remaining sprite
   width); projectiles still spawn 26 px from the body centre so a round can
   never appear on the far side of a wall hugging the fighter.

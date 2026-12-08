@@ -80,35 +80,60 @@ interface ArenaSceneData {
 
 // Held weapons are drawn pivoted on their *grip*, so the sprite extends forward
 // from the fighter's hands instead of being centred on (and half swallowed by)
-// the cube. Values are fractions of the trimmed sprite; compact weapons get
-// their own scale/rear so a piano is not the size of a fighter.
+// the cube. x/y are fractions of the trimmed sprite: the grip and the drop
+// below the arm line.
 interface WeaponHold {
   x: number;
   y: number;
-  scale?: number;
-  rear?: number;
 }
 
-const WEAPON_HOLD_SCALE = 0.85;
 const WEAPON_HOLD: Record<WeaponId, WeaponHold> = {
   handgun: { x: 0.32, y: 0.62 },
   smg: { x: 0.24, y: 0.6 },
   sniper: { x: 0.26, y: 0.5 },
   flamethrower: { x: 0.29, y: 0.55 },
-  plasma: { x: 0.5, y: 0.78, scale: 0.62, rear: 13 },
-  boulder: { x: 0.34, y: 0.82, scale: 0.64, rear: 13 },
-  piano: { x: 0.24, y: 0.72, scale: 0.6, rear: 13 },
-  cage: { x: 0.5, y: 0.88, scale: 0.66, rear: 13 },
+  plasma: { x: 0.5, y: 0.78 },
+  boulder: { x: 0.34, y: 0.82 },
+  piano: { x: 0.24, y: 0.72 },
+  cage: { x: 0.5, y: 0.88 },
   jet: { x: 0.3, y: 0.6 },
   laser: { x: 0.16, y: 0.6 },
   rocket: { x: 0.15, y: 0.6 },
   staff: { x: 0.15, y: 0.55 },
 };
 
+/**
+ * How long each held weapon is drawn, in game pixels - the fighter cube is 48.
+ *
+ * The sprites used to be scaled by eye (0.6-0.85 of a 24-48px source), which
+ * left a "grand piano" 36px wide: smaller than the cube carrying it, so at
+ * ordinary zoom the fighters looked empty-handed. Anchoring every weapon to a
+ * readable length relative to the fighter makes the whole arsenal legible
+ * whatever the screen size, and keeps muzzles, hand offsets and hit sparks in
+ * the same units.
+ */
+const WEAPON_DRAWN_WIDTH: Record<WeaponId, number> = {
+  handgun: 46,
+  smg: 60,
+  sniper: 92,
+  flamethrower: 74,
+  plasma: 52,
+  boulder: 58,
+  piano: 72,
+  cage: 54,
+  jet: 66,
+  laser: 84,
+  rocket: 82,
+  staff: 86,
+};
+
 /** Distance from the cube's centre to the back end of a held weapon, and how low
  * the hands hang below the arm line. */
-const WEAPON_HAND_REAR = 6;
+const WEAPON_HAND_REAR = 26;
 const WEAPON_HAND_DROP = 14;
+/** The weapon's lower edge never goes further than this below the cube's centre
+ * (the cube is 48 tall, so 26 keeps it just kissing the fighter's feet). */
+const WEAPON_HAND_FLOOR = 26;
 
 interface TerrainBlock {
   sprite: Phaser.Physics.Matter.Image;
@@ -273,6 +298,7 @@ export class ArenaScene extends Phaser.Scene {
   private arenaIndex = 0;
   private blueprint!: ArenaBlueprint;
   private touch?: TouchControls;
+  private buildStamp?: Phaser.GameObjects.Text;
 
   private p1!: Fighter;
   private p2!: Fighter;
@@ -891,7 +917,7 @@ export class ArenaScene extends Phaser.Scene {
     const weaponSprite = this.add
       .image(x, y, `weapon_${weaponId}`)
       .setOrigin(hold.x, hold.y)
-      .setScale(hold.scale ?? WEAPON_HOLD_SCALE)
+      .setScale(this.weaponHoldScale(weaponId))
       .setDepth(18);
     const eyesSprite = this.add
       .image(x, y - 12, 'eyes_normal')
@@ -1026,6 +1052,11 @@ export class ArenaScene extends Phaser.Scene {
       this.badgeContainer.setPosition(view.left + view.width / 2, view.top + 72 * scale);
       this.badgeContainer.setScale(scale);
     }
+    if (this.buildStamp) {
+      this.buildStamp
+        .setPosition(view.left + view.width / 2, view.top + view.height - 6)
+        .setScale(Phaser.Math.Clamp(scale * 0.85, 0.7, 1.2));
+    }
     // Force a repaint with the new geometry.
     this.lastHudKey = '';
     this.drawHudIfDirty();
@@ -1033,6 +1064,16 @@ export class ArenaScene extends Phaser.Scene {
 
   private setupHud(): void {
     this.hudGfx = this.add.graphics().setDepth(400);
+    // Which build is on screen: makes a stale preview tab obvious at a glance.
+    this.buildStamp = this.add
+      .text(0, 0, `build ${__COMMIT__}`, {
+        fontFamily: 'monospace',
+        fontSize: '11px',
+        color: '#bfe8e4',
+      })
+      .setOrigin(0.5, 1)
+      .setAlpha(0.4)
+      .setDepth(401);
 
     this.p1ScoreText = createPixelText(this, 0, 0, String(this.p1Score), {
       fontSize: 62,
@@ -2820,10 +2861,17 @@ export class ArenaScene extends Phaser.Scene {
     // fat orbs get pushed out as far as long rifles do.
     const hold = WEAPON_HOLD[f.weaponId];
     const drawn = this.weaponDrawnWidth(f.weaponId);
-    const out = (hold.rear ?? WEAPON_HAND_REAR) + hold.x * drawn;
+    // The back end of the sprite starts just outside the cube, so a held weapon
+    // reads as *carried* instead of being painted across the fighter's face.
+    const out = WEAPON_HAND_REAR + hold.x * drawn;
     // Sideways clearance grows as the aim goes vertical, so a rifle aimed at the
-    // ceiling is held beside the face instead of painting over the visor.
-    const drop = WEAPON_HAND_DROP + Math.abs(dirY) * 12;
+    // ceiling is held beside the face instead of painting over the visor - but
+    // never so low that a piano drags through the floor.
+    const drop = Phaser.Math.Clamp(
+      Math.min(WEAPON_HAND_DROP + Math.abs(dirY) * 12, WEAPON_HAND_FLOOR - (1 - hold.y) * this.weaponDrawnHeight(f.weaponId)),
+      0,
+      40
+    );
     return {
       x: f.bodySprite.x + dirX * out + perpX * drop,
       y: f.bodySprite.y + dirY * out + perpY * drop,
@@ -2832,10 +2880,29 @@ export class ArenaScene extends Phaser.Scene {
     };
   }
 
+  /**
+   * Width of the weapon's sprite, in *texture* pixels. Textures are drawn at
+   * 2x supersampling, so this is the number the scale must divide.
+   */
+  private weaponTextureWidth(id: WeaponId): number {
+    const frame = this.textures.getFrame(`weapon_${id}`);
+    return frame?.width ?? (WEAPON_ART[id]?.w ?? 44) * 2;
+  }
+
+  /** Sprite scale that makes a weapon the length WEAPON_DRAWN_WIDTH asks for. */
+  private weaponHoldScale(id: WeaponId): number {
+    return WEAPON_DRAWN_WIDTH[id] / this.weaponTextureWidth(id);
+  }
+
   /** On-screen length of a weapon sprite, in game pixels. */
   private weaponDrawnWidth(id: WeaponId): number {
-    const hold = WEAPON_HOLD[id];
-    return (WEAPON_ART[id]?.w ?? 44) * (hold.scale ?? WEAPON_HOLD_SCALE);
+    return WEAPON_DRAWN_WIDTH[id];
+  }
+
+  /** On-screen height of a weapon sprite, in game pixels. */
+  private weaponDrawnHeight(id: WeaponId): number {
+    const frame = this.textures.getFrame(`weapon_${id}`);
+    return (frame?.height ?? (WEAPON_ART[id]?.h ?? 44) * 2) * this.weaponHoldScale(id);
   }
 
   /** Distance from the hands to the muzzle, i.e. how far the barrel reaches. */
@@ -4123,8 +4190,11 @@ export class ArenaScene extends Phaser.Scene {
     const cos = Math.cos(ang);
     const sin = Math.sin(ang);
 
-    // Subtle 2-pip sight line + outlined direction chevron for clear pure-keyboard aiming
-    for (const dist of [42, 54]) {
+    // Subtle 2-pip sight line + outlined direction chevron for clear pure-keyboard
+    // aiming. Both start past the barrel tip, so a long rifle or a piano never
+    // swallows its own reticle.
+    const reach = WEAPON_HAND_REAR + this.weaponDrawnWidth(f.weaponId);
+    for (const dist of [reach + 6, reach + 18]) {
       const dx = f.bodySprite.x + cos * dist;
       const dy = f.bodySprite.y + sin * dist;
       this.aimGfx.fillStyle(COLORS.BLACK, 0.85);
@@ -4133,8 +4203,8 @@ export class ArenaScene extends Phaser.Scene {
       this.aimGfx.fillRect(dx - 2, dy - 2, 4, 4);
     }
 
-    const px = f.bodySprite.x + cos * 68;
-    const py = f.bodySprite.y + sin * 68;
+    const px = f.bodySprite.x + cos * (reach + 32);
+    const py = f.bodySprite.y + sin * (reach + 32);
     const tipX = px + cos * 9;
     const tipY = py + sin * 9;
     const perpX = -sin * 6;
