@@ -1,0 +1,3377 @@
+import Phaser from 'phaser';
+import { sound } from '../audio';
+import { createPixelText, createReturnButton, drawArenaBackdrop, fitWorldCamera } from '../backdrop';
+import {
+  BLOCK_SIZE,
+  BlockMaterial,
+  BURN_DURATION_MS,
+  CAGE_DURATION_MS,
+  COLORS,
+  DASH_COOLDOWN_MS,
+  DASH_ENERGY_COST,
+  ENERGY_REGEN_DELAY_MS,
+  FIXED_STEP_MS,
+  GAME_HEIGHT,
+  GAME_WIDTH,
+  GROUND_HEIGHT,
+  MAX_ENERGY,
+  OVERDRIVE_DURATION_MS,
+  PickupType,
+  PLAYER_MAX_HP,
+  PLAYER_SIZE,
+  SHIELD_DURATION_MS,
+  STEP_VEL_SCALE,
+  WEAPON_SPECS,
+  WeaponId,
+} from '../constants';
+import {
+  ARENAS,
+  ArenaBlueprint,
+  checkRoundOutcome,
+  computeCollisionImpact,
+  computeDamageAndKnockback,
+  computeEdgeEquilibrium,
+  computeEnergyStep,
+  computeJointStress,
+  computeJumpHoldStep,
+  computeMovementStep,
+  computeNewtonianMomentumTransfer,
+  computeWindStep,
+  getEnergyBarState,
+  getHealthBarColor,
+  gridToWorld,
+  KeyboardAimState,
+  pickRandomArenaIndex,
+  pickRandomWeaponId,
+  segmentIntersectsAABB,
+  SurfaceKind,
+  updateKeyboardAimState,
+  WindState,
+} from '../rules';
+import { playShutterReveal, transitionWithShutter } from '../shutter';
+import { ensureGameTextures } from '../textures';
+
+const PARTICLE_POOL_SIZE = 96;
+const FLAME_POOL_SIZE = 40;
+const SNOW_COUNT = 36;
+
+interface ArenaSceneData {
+  p1Score?: number;
+  p2Score?: number;
+  lastArenaIndex?: number | null;
+  shutterReveal?: boolean;
+}
+
+interface TerrainBlock {
+  sprite: Phaser.Physics.Matter.Image;
+  body: MatterJS.BodyType;
+  material: BlockMaterial;
+  hp: number;
+  maxHp: number;
+  damaged: boolean;
+  pillarGroup?: string;
+  joints: StructuralJoint[];
+  destroyed: boolean;
+}
+
+interface StructuralJoint {
+  constraint: MatterJS.ConstraintType;
+  a: TerrainBlock;
+  b: TerrainBlock;
+  restLen: number;
+  maxStretchPx: number;
+  broken: boolean;
+}
+
+interface Fighter {
+  id: 1 | 2;
+  bodySprite: Phaser.Physics.Matter.Image;
+  body: MatterJS.BodyType;
+  shadowSprite: Phaser.GameObjects.Image;
+  weaponSprite: Phaser.GameObjects.Image;
+  eyesSprite: Phaser.GameObjects.Image;
+  auraSprite: Phaser.GameObjects.Image;
+  flashSprite: Phaser.GameObjects.Image;
+  flashMs: number;
+  cageOverlay: Phaser.GameObjects.Image;
+  weaponId: WeaponId;
+  hp: number;
+  hpGhost: number;
+  facing: 1 | -1;
+  aimAngle: number;
+  aimState: KeyboardAimState;
+  energy: number;
+  energyRegenDelayMs: number;
+  lowEnergyFlashMs: number;
+  dashCooldownMs: number;
+  dashActiveMs: number;
+  overdriveMs: number;
+  shieldMs: number;
+  burnMs: number;
+  burnTickMs: number;
+  cagedMs: number;
+  fireCooldownMs: number;
+  groundedFrames: number;
+  surfaceKind: SurfaceKind;
+  groundNormalY: number;
+  groundNormalX: number;
+  groundVx: number;
+  groundBlock?: TerrainBlock;
+  onSolidFloor: boolean;
+  coyoteMs: number;
+  jumpHoldMs: number;
+  jumpBufferMs: number;
+  jumpLeaveMs: number;
+  knockbackMs: number;
+  blockImpactCooldownMs: number;
+  bodyBashCooldownMs: number;
+  airDragJitter: number;
+  prevVy: number;
+  squintMs: number;
+  blinkMs: number;
+  nextBlinkMs: number;
+  jetActiveMs: number;
+  jetHitCooldownMs: number;
+  eyeState: 'normal' | 'squint' | 'ko';
+  auraState: 'none' | 'shield' | 'energy';
+  dead: boolean;
+}
+
+interface Projectile {
+  sprite: Phaser.Physics.Matter.Image;
+  ownerId: 1 | 2;
+  kind: 'cage' | 'boulder' | 'plasma' | 'sniper' | 'smg' | 'handgun' | 'rocket' | 'piano';
+  damage: number;
+  knockback: number;
+  prevX: number;
+  prevY: number;
+  ttlMs: number;
+  armDelayMs: number;
+  destroyed: boolean;
+}
+
+interface FlameSlot {
+  sprite: Phaser.GameObjects.Image;
+  active: boolean;
+  ownerId: 1 | 2;
+  vx: number;
+  vy: number;
+  lifeMs: number;
+  maxLifeMs: number;
+  hitMask: number;
+}
+
+interface ParticleSlot {
+  sprite: Phaser.GameObjects.Image;
+  active: boolean;
+  vx: number;
+  vy: number;
+  lifeMs: number;
+  maxLifeMs: number;
+}
+
+interface PickupEntity {
+  sprite: Phaser.Physics.Matter.Image;
+  type: PickupType;
+  ttlMs: number;
+  destroyed: boolean;
+}
+
+export class ArenaScene extends Phaser.Scene {
+  private p1Score = 0;
+  private p2Score = 0;
+  private lastArenaIndex: number | null = null;
+  private shutterReveal = false;
+  private arenaIndex = 0;
+  private blueprint!: ArenaBlueprint;
+
+  private p1!: Fighter;
+  private p2!: Fighter;
+
+  private blocks: TerrainBlock[] = [];
+  private joints: StructuralJoint[] = [];
+  private bodyToBlock = new Map<number, TerrainBlock>();
+  private projectiles: Projectile[] = [];
+  private bodyToProj = new Map<number, Projectile>();
+  private pickups: PickupEntity[] = [];
+  private bodyToPickup = new Map<number, PickupEntity>();
+
+  // Fixed zero-GC pools
+  private particlePool: ParticleSlot[] = [];
+  private particleCursor = 0;
+  private flamePool: FlameSlot[] = [];
+  private flameCursor = 0;
+  private beamGfx!: Phaser.GameObjects.Graphics;
+  private beamAlpha = 0;
+  private aimGfx!: Phaser.GameObjects.Graphics;
+
+  // Batched snow typed arrays
+  private weatherGfx!: Phaser.GameObjects.Graphics;
+  private snowX = new Float32Array(SNOW_COUNT);
+  private snowY = new Float32Array(SNOW_COUNT);
+  private snowVx = new Float32Array(SNOW_COUNT);
+  private snowVy = new Float32Array(SNOW_COUNT);
+
+  private hudGfx!: Phaser.GameObjects.Graphics;
+  private lastHudKey = '';
+  private lastDatasetKey = '';
+  private p1ScoreText!: Phaser.GameObjects.Text;
+  private p2ScoreText!: Phaser.GameObjects.Text;
+  private pickupSpawnMs = 4500;
+  private roundEnded = false;
+  private hitstopMs = 0;
+  private koSlowMoMs = 0;
+  private physicsAccumMs = 0;
+  private fpsSampleMs = 0;
+  private fpsFrameCount = 0;
+  private currentFps = 90;
+  private windState: WindState = { currentVx: 0, targetVx: 0, timerMs: 2500 };
+  private readonly tmpVec = { x: 0, y: 0 };
+  private readonly latchP1 = { upJust: false, dashJust: false, shootJust: false };
+  private readonly latchP2 = { upJust: false, dashJust: false, shootJust: false };
+
+  private keys!: {
+    p1Left: Phaser.Input.Keyboard.Key;
+    p1Right: Phaser.Input.Keyboard.Key;
+    p1Up: Phaser.Input.Keyboard.Key;
+    p1Down: Phaser.Input.Keyboard.Key;
+    p1Dash: Phaser.Input.Keyboard.Key;
+    p1Shoot: Phaser.Input.Keyboard.Key;
+    p2Left: Phaser.Input.Keyboard.Key;
+    p2Right: Phaser.Input.Keyboard.Key;
+    p2Up: Phaser.Input.Keyboard.Key;
+    p2Down: Phaser.Input.Keyboard.Key;
+    p2Dash: Phaser.Input.Keyboard.Key;
+    p2Shoot: Phaser.Input.Keyboard.Key;
+  };
+
+  private catTerrain = 0;
+  private catP1 = 0;
+  private catP2 = 0;
+  private catProj = 0;
+  private catPickup = 0;
+
+  private onCollisionActive?: (event: Phaser.Physics.Matter.Events.CollisionActiveEvent) => void;
+  private onCollisionStart?: (event: Phaser.Physics.Matter.Events.CollisionStartEvent) => void;
+  private onWindowBlur?: () => void;
+  private onVisibilityChange?: () => void;
+
+  constructor() {
+    super({ key: 'ArenaScene' });
+  }
+
+  public init(data?: ArenaSceneData): void {
+    this.p1Score = data?.p1Score ?? 0;
+    this.p2Score = data?.p2Score ?? 0;
+    this.lastArenaIndex = data?.lastArenaIndex ?? null;
+    this.shutterReveal = Boolean(data?.shutterReveal);
+  }
+
+  public create(): void {
+    document.body.dataset.state = 'playing';
+    ensureGameTextures(this);
+    fitWorldCamera(this);
+    drawArenaBackdrop(this, -100);
+    playShutterReveal(this, { shutterReveal: this.shutterReveal });
+
+    this.blocks.length = 0;
+    this.joints.length = 0;
+    this.bodyToBlock.clear();
+    this.projectiles.length = 0;
+    this.bodyToProj.clear();
+    this.pickups.length = 0;
+    this.bodyToPickup.clear();
+    this.particlePool.length = 0;
+    this.flamePool.length = 0;
+    this.particleCursor = 0;
+    this.flameCursor = 0;
+    this.beamAlpha = 0;
+    this.lastHudKey = '';
+    this.lastDatasetKey = '';
+    this.roundEnded = false;
+    this.hitstopMs = 0;
+    this.koSlowMoMs = 0;
+    this.physicsAccumMs = 0;
+    this.fpsSampleMs = 0;
+    this.fpsFrameCount = 0;
+    this.currentFps = 90;
+    this.pickupSpawnMs = 4200;
+    this.windState = { currentVx: 0, targetVx: 0, timerMs: 2200 };
+
+    // Deterministic fixed-timestep Matter world setup (90 Hz native simulation)
+    this.matter.world.autoUpdate = false;
+    this.matter.world.setGravity(0, 1.55);
+    this.catTerrain = this.matter.world.nextCategory();
+    this.catP1 = this.matter.world.nextCategory();
+    this.catP2 = this.matter.world.nextCategory();
+    this.catProj = this.matter.world.nextCategory();
+    this.catPickup = this.matter.world.nextCategory();
+
+    const allDynamicMask =
+      this.catTerrain | this.catP1 | this.catP2 | this.catProj | this.catPickup;
+
+    // Invisible side barriers & ceiling (zero wall/ceiling friction so players never stick)
+    this.matter.add.rectangle(-28, GAME_HEIGHT / 2, 56, GAME_HEIGHT * 3, {
+      isStatic: true,
+      friction: 0,
+      frictionStatic: 0,
+      restitution: 0.14,
+      label: 'wall',
+      collisionFilter: { category: this.catTerrain, mask: allDynamicMask },
+    });
+    this.matter.add.rectangle(GAME_WIDTH + 28, GAME_HEIGHT / 2, 56, GAME_HEIGHT * 3, {
+      isStatic: true,
+      friction: 0,
+      frictionStatic: 0,
+      restitution: 0.14,
+      label: 'wall',
+      collisionFilter: { category: this.catTerrain, mask: allDynamicMask },
+    });
+    this.matter.add.rectangle(GAME_WIDTH / 2, -160, GAME_WIDTH + 120, 40, {
+      isStatic: true,
+      friction: 0,
+      frictionStatic: 0,
+      label: 'ceiling',
+      collisionFilter: { category: this.catTerrain, mask: allDynamicMask },
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const forcedArena = Number(params.get('arena'));
+    if (forcedArena >= 1 && forcedArena <= ARENAS.length) {
+      this.arenaIndex = forcedArena - 1;
+    } else {
+      this.arenaIndex = pickRandomArenaIndex(this.lastArenaIndex);
+    }
+    this.blueprint = ARENAS[this.arenaIndex];
+
+    const forcedP1W = params.get('p1w') as WeaponId | null;
+    const forcedP2W = params.get('p2w') as WeaponId | null;
+    const p1Weapon =
+      forcedP1W && WEAPON_SPECS[forcedP1W] ? forcedP1W : pickRandomWeaponId();
+    const p2Weapon =
+      forcedP2W && WEAPON_SPECS[forcedP2W] ? forcedP2W : pickRandomWeaponId();
+
+    const isGrounded = this.blueprint.hasGroundFloor;
+    const groundY = GAME_HEIGHT - GROUND_HEIGHT;
+    const groundTexKey = 'arena_ground_minecraft_cached';
+
+    if (isGrounded) {
+      // Solid bedrock ground floor across arena bottom (Grounded Arena)
+      this.matter.add.rectangle(
+        GAME_WIDTH / 2,
+        GAME_HEIGHT - GROUND_HEIGHT / 2 + 24,
+        GAME_WIDTH + 120,
+        GROUND_HEIGHT + 48,
+        {
+          isStatic: true,
+          friction: 0.55,
+          frictionStatic: 0.95,
+          restitution: 0.04,
+          label: 'ground',
+          collisionFilter: { category: this.catTerrain, mask: allDynamicMask },
+        }
+      );
+
+      if (!this.textures.exists(groundTexKey)) {
+        const gTex = this.textures.createCanvas(groundTexKey, GAME_WIDTH, GROUND_HEIGHT);
+        if (gTex) {
+          const ctx = gTex.getContext();
+          // Layer 1: Dark bedrock base (y: 20 to 34)
+          ctx.fillStyle = `#${COLORS.BEDROCK_BASE.toString(16).padStart(6, '0')}`;
+          ctx.fillRect(0, 20, GAME_WIDTH, 14);
+          ctx.fillStyle = `#${COLORS.BEDROCK_DARK.toString(16).padStart(6, '0')}`;
+          for (let bx = 0; bx < GAME_WIDTH; bx += 14) {
+            ctx.fillRect(bx, 22 + ((bx * 7) % 8), 6, 4);
+          }
+          ctx.fillStyle = `#${COLORS.BEDROCK_LIGHT.toString(16).padStart(6, '0')}`;
+          for (let bx = 0; bx < GAME_WIDTH; bx += 18) {
+            ctx.fillRect(bx + 4, 21 + ((bx * 11) % 7), 5, 3);
+          }
+
+          // Layer 2: Rich dark dirt middle (y: 7 to 21)
+          ctx.fillStyle = `#${COLORS.DIRT_BASE.toString(16).padStart(6, '0')}`;
+          ctx.fillRect(0, 7, GAME_WIDTH, 14);
+          ctx.fillStyle = `#${COLORS.DIRT_DARK.toString(16).padStart(6, '0')}`;
+          for (let dx = 0; dx < GAME_WIDTH; dx += 12) {
+            ctx.fillRect(dx + 2, 9 + ((dx * 5) % 8), 4, 4);
+          }
+          ctx.fillStyle = `#${COLORS.DIRT_LIGHT.toString(16).padStart(6, '0')}`;
+          for (let dx = 0; dx < GAME_WIDTH; dx += 16) {
+            ctx.fillRect(dx + 5, 11 + ((dx * 9) % 7), 3, 3);
+          }
+
+          // Layer 3: Minecraft-style stepped pixel grass overhangs (y: 5 to 11)
+          ctx.fillStyle = `#${COLORS.GRASS_SHADOW.toString(16).padStart(6, '0')}`;
+          for (let gx = 0; gx < GAME_WIDTH; gx += 8) {
+            const h = 3 + ((gx * 3) % 4);
+            ctx.fillRect(gx, 5, 5, h);
+          }
+          ctx.fillStyle = `#${COLORS.GRASS_TOP.toString(16).padStart(6, '0')}`;
+          for (let gx = 0; gx < GAME_WIDTH; gx += 8) {
+            const h = 2 + ((gx * 3) % 4);
+            ctx.fillRect(gx, 4, 4, h);
+          }
+
+          // Layer 4: Vibrant grass top crust (y: 1 to 5)
+          ctx.fillStyle = `#${COLORS.GRASS_TOP.toString(16).padStart(6, '0')}`;
+          ctx.fillRect(0, 1, GAME_WIDTH, 4);
+
+          // Layer 5: Grass blade tufts poking up along surface
+          ctx.fillStyle = `#${COLORS.GRASS_HIGHLIGHT.toString(16).padStart(6, '0')}`;
+          for (let tx = 0; tx < GAME_WIDTH; tx += 12) {
+            ctx.fillRect(tx, 0, 2, 2);
+            ctx.fillRect(tx + 4, 1, 2, 2);
+          }
+
+          // Layer 6: Vertical grid seams aligned with BLOCK_SIZE
+          ctx.fillStyle = `#${COLORS.BEDROCK_DARK.toString(16).padStart(6, '0')}`;
+          for (let gx = 0; gx <= GAME_WIDTH; gx += BLOCK_SIZE) {
+            ctx.fillRect(gx - 1, 7, 2, GROUND_HEIGHT - 7);
+          }
+
+          // Layer 7: Crisp black top line
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, GAME_WIDTH, 1);
+          gTex.refresh();
+        }
+      }
+
+      this.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT + 1200, GAME_WIDTH + 4800, 2400, COLORS.BEDROCK_BASE).setDepth(4);
+      this.add.rectangle(-1200, groundY + GROUND_HEIGHT / 2, 2400, GROUND_HEIGHT, COLORS.BEDROCK_BASE).setDepth(4);
+      this.add.rectangle(GAME_WIDTH + 1200, groundY + GROUND_HEIGHT / 2, 2400, GROUND_HEIGHT, COLORS.BEDROCK_BASE).setDepth(4);
+      this.add.image(GAME_WIDTH / 2, groundY + GROUND_HEIGHT / 2, groundTexKey).setDepth(4);
+    } else {
+      // Abyss Arena: No bottom ground body; bottom void hazard gradient
+      const abyssGfx = this.add.graphics().setDepth(-5);
+      abyssGfx.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0, 0, 0.9, 0.9);
+      abyssGfx.fillRect(0, GAME_HEIGHT - 70, GAME_WIDTH, 70);
+    }
+
+    this.initPools();
+    this.buildArenaTerrain(this.blueprint);
+    this.p1 = this.createFighter(1, this.blueprint.p1Spawn.x, this.blueprint.p1Spawn.y, p1Weapon);
+    this.p2 = this.createFighter(2, this.blueprint.p2Spawn.x, this.blueprint.p2Spawn.y, p2Weapon);
+
+    this.weatherGfx = this.add.graphics().setDepth(-10);
+    if (this.blueprint.hasSnowWeather) {
+      for (let i = 0; i < SNOW_COUNT; i++) {
+        this.snowX[i] = Math.random() * GAME_WIDTH;
+        this.snowY[i] = Math.random() * GAME_HEIGHT;
+        this.snowVx[i] = Phaser.Math.FloatBetween(-18, 18);
+        this.snowVy[i] = Phaser.Math.FloatBetween(38, 72);
+      }
+    }
+
+    this.setupHud();
+    this.setupInput();
+    this.setupCollisions();
+
+    createReturnButton(this, () => {
+      sound.jump();
+      transitionWithShutter(this, 'TitleScene');
+    });
+
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.cleanup());
+    this.syncBodyDataset();
+  }
+
+  private initPools(): void {
+    for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
+      const sprite = this.add
+        .image(-100, -100, 'pixel_dot')
+        .setDisplaySize(7, 7)
+        .setDepth(28)
+        .setActive(false)
+        .setVisible(false);
+      this.particlePool.push({
+        sprite,
+        active: false,
+        vx: 0,
+        vy: 0,
+        lifeMs: 0,
+        maxLifeMs: 1,
+      });
+    }
+
+    for (let i = 0; i < FLAME_POOL_SIZE; i++) {
+      const sprite = this.add
+        .image(-100, -100, 'pixel_dot')
+        .setDisplaySize(16, 16)
+        .setDepth(22)
+        .setActive(false)
+        .setVisible(false);
+      this.flamePool.push({
+        sprite,
+        active: false,
+        ownerId: 1,
+        vx: 0,
+        vy: 0,
+        lifeMs: 0,
+        maxLifeMs: 390,
+        hitMask: 0,
+      });
+    }
+
+    this.beamGfx = this.add.graphics().setDepth(30).setVisible(false);
+    this.aimGfx = this.add.graphics().setDepth(35);
+  }
+
+  private cleanup(): void {
+    if (this.onCollisionActive) {
+      this.matter?.world?.off('collisionactive', this.onCollisionActive);
+      this.onCollisionActive = undefined;
+    }
+    if (this.onCollisionStart) {
+      this.matter?.world?.off('collisionstart', this.onCollisionStart);
+      this.onCollisionStart = undefined;
+    }
+    if (this.onWindowBlur) {
+      window.removeEventListener('blur', this.onWindowBlur);
+      this.onWindowBlur = undefined;
+    }
+    if (this.onVisibilityChange) {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+      this.onVisibilityChange = undefined;
+    }
+    this.input.keyboard?.removeAllListeners();
+    this.bodyToBlock.clear();
+    this.bodyToProj.clear();
+    this.bodyToPickup.clear();
+    this.blocks.length = 0;
+    this.joints.length = 0;
+    this.projectiles.length = 0;
+    this.pickups.length = 0;
+    this.particlePool.length = 0;
+    this.flamePool.length = 0;
+  }
+
+  private buildArenaTerrain(bp: ArenaBlueprint): void {
+    const gridMap = new Map<string, TerrainBlock>();
+
+    for (const def of bp.blocks) {
+      const pos = gridToWorld(def.col, def.rowFromBottom);
+      const texKey =
+        def.material === 'wood'
+          ? 'block_wood'
+          : def.material === 'ice'
+            ? 'block_ice'
+            : def.material === 'snow'
+              ? 'block_snow'
+              : 'block_stone';
+
+      const friction =
+        def.material === 'ice'
+          ? 0.04
+          : def.material === 'snow'
+            ? 0.42
+            : 0.9;
+      const density =
+        def.material === 'stone'
+          ? def.bridgeGroup
+            ? 0.0028
+            : 0.0068
+          : def.material === 'wood'
+            ? 0.0028
+            : 0.0016;
+      const maxHp =
+        def.material === 'stone'
+          ? 110
+          : def.material === 'wood'
+            ? 56
+            : def.material === 'snow'
+              ? 44
+              : 30;
+
+      const startStatic = Boolean(def.anchored) || Boolean(def.pillarGroup);
+      // Precise flat-faced box hitbox (1px minimal chamfer eliminates corner-rolling/overlap jitter)
+      const sprite = this.matter.add.image(pos.x, pos.y, texKey, undefined, {
+        isStatic: startStatic,
+        friction,
+        frictionStatic: def.material === 'ice' ? 0.04 : def.material === 'snow' ? 0.55 : 1.0,
+        frictionAir: 0.02,
+        restitution: 0.01,
+        slop: 0.08,
+        density,
+        sleepThreshold: 55,
+        chamfer: { radius: 1 },
+        label: `block_${def.material}`,
+      });
+      sprite.setDisplaySize(BLOCK_SIZE, BLOCK_SIZE);
+      sprite.setDepth(5);
+      sprite.setCollisionCategory(this.catTerrain);
+      sprite.setCollidesWith([
+        this.catTerrain,
+        this.catP1,
+        this.catP2,
+        this.catProj,
+        this.catPickup,
+      ]);
+
+      const body = sprite.body as MatterJS.BodyType;
+      if (!startStatic) {
+        // High resting rotational inertia keeps flat-faced stacks plumb until impacted
+        this.matter.body.setInertia(body, body.inertia * (def.bridgeGroup ? 1.5 : 4.5));
+        if (!def.bridgeGroup) {
+          sprite.setToSleep();
+        }
+      }
+
+      const tb: TerrainBlock = {
+        sprite,
+        body,
+        material: def.material,
+        hp: maxHp,
+        maxHp,
+        damaged: false,
+        pillarGroup: def.pillarGroup,
+        joints: [],
+        destroyed: false,
+      };
+      this.blocks.push(tb);
+      this.bodyToBlock.set(body.id, tb);
+      gridMap.set(`${def.col}:${def.rowFromBottom}`, tb);
+    }
+
+    const linkedPairs = new Set<string>();
+    const addUniqueJoint = (
+      a: TerrainBlock,
+      b: TerrainBlock,
+      stiffness: number,
+      damping: number,
+      maxStretchPx: number
+    ) => {
+      if (a === b) return;
+      const key =
+        a.body.id < b.body.id ? `${a.body.id}:${b.body.id}` : `${b.body.id}:${a.body.id}`;
+      if (linkedPairs.has(key)) return;
+      linkedPairs.add(key);
+      this.linkBlocks(a, b, BLOCK_SIZE, stiffness, damping, maxStretchPx);
+    };
+
+    for (const def of bp.blocks) {
+      const cur = gridMap.get(`${def.col}:${def.rowFromBottom}`);
+      if (!cur) continue;
+
+      if (def.bridgeGroup) {
+        const stretch = cur.material === 'ice' ? 14 : cur.material === 'stone' ? 20 : 18;
+        const left = gridMap.get(`${def.col - 1}:${def.rowFromBottom}`);
+        if (left) addUniqueJoint(left, cur, 0.86, 0.62, stretch);
+
+        const right = gridMap.get(`${def.col + 1}:${def.rowFromBottom}`);
+        if (right && !def.bridgeGroup.startsWith('strut_')) {
+          const rightDef = bp.blocks.find(
+            (b) => b.col === def.col + 1 && b.rowFromBottom === def.rowFromBottom
+          );
+          if (rightDef && !rightDef.bridgeGroup) {
+            addUniqueJoint(cur, right, 0.86, 0.62, stretch);
+          }
+        }
+        if (def.bridgeGroup.startsWith('strut_')) {
+          const below = gridMap.get(`${def.col}:${def.rowFromBottom - 1}`);
+          if (below) addUniqueJoint(below, cur, 0.88, 0.6, stretch);
+          const above = gridMap.get(`${def.col}:${def.rowFromBottom + 1}`);
+          if (above && above.sprite.x === cur.sprite.x) {
+            const aboveDef = bp.blocks.find(
+              (b) => b.col === def.col && b.rowFromBottom === def.rowFromBottom + 1
+            );
+            if (aboveDef && !aboveDef.bridgeGroup?.startsWith('strut_')) {
+              addUniqueJoint(cur, above, 0.88, 0.6, stretch);
+            }
+          }
+        }
+        continue;
+      }
+    }
+  }
+
+  private linkBlocks(
+    a: TerrainBlock,
+    b: TerrainBlock,
+    length: number,
+    stiffness: number,
+    damping: number,
+    maxStretchPx = 14
+  ): void {
+    const c = this.matter.add.constraint(a.body, b.body, length, stiffness, { damping });
+    const joint: StructuralJoint = {
+      constraint: c,
+      a,
+      b,
+      restLen: length,
+      maxStretchPx,
+      broken: false,
+    };
+    a.joints.push(joint);
+    b.joints.push(joint);
+    this.joints.push(joint);
+  }
+
+  private createFighter(id: 1 | 2, x: number, y: number, weaponId: WeaponId): Fighter {
+    const texKey = id === 1 ? 'player1_body' : 'player2_body';
+    const cat = id === 1 ? this.catP1 : this.catP2;
+    const otherCat = id === 1 ? this.catP2 : this.catP1;
+
+    const shadowSprite = this.add
+      .image(x + 5, y + 6, texKey)
+      .setDisplaySize(PLAYER_SIZE, PLAYER_SIZE)
+      .setTint(0x000000)
+      .setAlpha(0.28)
+      .setDepth(14);
+
+    const weaponWeight = WEAPON_SPECS[weaponId].weight;
+    // Tight 48x48 core hitbox (2x supersampled source is 104x104 -> 96x96 before 0.5 scale) with 1.5px chamfer
+    const hitSide2x = (PLAYER_SIZE - 4) * 2;
+    const bodySprite = this.matter.add.image(x, y, texKey, undefined, {
+      shape: { type: 'rectangle', width: hitSide2x, height: hitSide2x },
+      chamfer: { radius: 3 },
+      density: 0.0032 * weaponWeight,
+      friction: 0,
+      frictionStatic: 0,
+      frictionAir: 0.002,
+      restitution: 0.01,
+      slop: 0.05,
+      sleepThreshold: Infinity, // Fighters never go to sleep
+      label: `player_${id}`,
+    });
+    bodySprite.setDisplaySize(PLAYER_SIZE, PLAYER_SIZE);
+    bodySprite.setDepth(16);
+    bodySprite.setCollisionCategory(cat);
+    bodySprite.setCollidesWith([this.catTerrain, otherCat, this.catProj, this.catPickup]);
+
+    const body = bodySprite.body as MatterJS.BodyType;
+    // Resist edge-rolling spin explosions while allowing subtle physical hit tilt
+    this.matter.body.setInertia(body, body.inertia * 2.4);
+
+    const weaponSprite = this.add.image(x, y, `weapon_${weaponId}`).setScale(0.64).setDepth(18);
+    const eyesSprite = this.add
+      .image(x, y - 12, 'eyes_normal')
+      .setScale(0.6)
+      .setDepth(17);
+    const auraSprite = this.add
+      .image(x, y, 'aura_shield')
+      .setDisplaySize(PLAYER_SIZE + 18, PLAYER_SIZE + 18)
+      .setDepth(15)
+      .setVisible(false);
+    const flashSprite = this.add
+      .image(x, y, 'circle_dot')
+      .setDepth(32)
+      .setVisible(false);
+    const cageOverlay = this.add
+      .image(x, y, 'proj_cage')
+      .setDisplaySize(PLAYER_SIZE + 4, PLAYER_SIZE + 4)
+      .setDepth(19)
+      .setVisible(false);
+
+    const startAimAngle = id === 1 ? 0 : Math.PI;
+    return {
+      id,
+      bodySprite,
+      body,
+      shadowSprite,
+      weaponSprite,
+      eyesSprite,
+      auraSprite,
+      flashSprite,
+      flashMs: 0,
+      cageOverlay,
+      weaponId,
+      hp: PLAYER_MAX_HP,
+      hpGhost: PLAYER_MAX_HP,
+      facing: id === 1 ? 1 : -1,
+      aimAngle: startAimAngle,
+      aimState: {
+        angle: startAimAngle,
+        diagMemoryDir: 0,
+        diagMemoryVert: 0,
+        diagMemoryMs: 0,
+      },
+      energy: MAX_ENERGY,
+      energyRegenDelayMs: 0,
+      lowEnergyFlashMs: 0,
+      dashCooldownMs: 0,
+      dashActiveMs: 0,
+      overdriveMs: 0,
+      shieldMs: 0,
+      burnMs: 0,
+      burnTickMs: 0,
+      cagedMs: 0,
+      fireCooldownMs: 250,
+      groundedFrames: 0,
+      surfaceKind: 'solid',
+      groundNormalY: -1,
+      groundNormalX: 0,
+      groundVx: 0,
+      groundBlock: undefined,
+      onSolidFloor: false,
+      coyoteMs: 0,
+      jumpHoldMs: 0,
+      jumpBufferMs: 0,
+      jumpLeaveMs: 0,
+      knockbackMs: 0,
+      blockImpactCooldownMs: 0,
+      bodyBashCooldownMs: 0,
+      airDragJitter: Phaser.Math.FloatBetween(-0.004, 0.01),
+      prevVy: 0,
+      squintMs: 0,
+      blinkMs: 0,
+      nextBlinkMs: Phaser.Math.Between(1800, 3600),
+      jetActiveMs: 0,
+      jetHitCooldownMs: 0,
+      eyeState: 'normal',
+      auraState: 'none',
+      dead: false,
+    };
+  }
+
+  private setupHud(): void {
+    this.hudGfx = this.add.graphics().setDepth(400);
+
+    this.p1ScoreText = createPixelText(this, 422, 42, String(this.p1Score), {
+      fontSize: 62,
+      color: COLORS.P1_SCORE_HEX,
+      shadowOffset: 4,
+      strokeThickness: 7,
+    }).setDepth(401);
+
+    this.p2ScoreText = createPixelText(this, GAME_WIDTH - 422, 42, String(this.p2Score), {
+      fontSize: 62,
+      color: COLORS.P2_SCORE_HEX,
+      shadowOffset: 4,
+      strokeThickness: 7,
+    }).setDepth(401);
+
+    // Match-start arena classification badge (Grounded vs Abyss)
+    const isGrounded = this.blueprint.hasGroundFloor;
+    const badgeColor = isGrounded ? COLORS.GRASS_TOP : COLORS.BURN_ORANGE;
+    const badgeColorHex = isGrounded ? '#59B52A' : '#FF7B1C';
+    const badgeTitle = isGrounded ? '[ GROUNDED ARENA ]' : '[ NO GROUND · ABYSS ]';
+    const badgeSubtitle = isGrounded ? 'SOLID BEDROCK PLATFORM' : 'BOTTOM VOID · FALLING IS FATAL';
+
+    const badgeContainer = this.add.container(GAME_WIDTH / 2, 72).setDepth(410);
+    const badgeBg = this.add.graphics();
+    badgeBg.fillStyle(0x0a1012, 0.9);
+    badgeBg.lineStyle(2, badgeColor, 1);
+    badgeBg.strokeRect(-160, -18, 320, 36);
+    badgeBg.fillRect(-160, -18, 320, 36);
+
+    const titleText = createPixelText(this, 0, -4, badgeTitle, {
+      fontSize: 16,
+      color: badgeColorHex,
+      strokeThickness: 3,
+    }).setOrigin(0.5);
+
+    const subText = createPixelText(this, 0, 9, badgeSubtitle, {
+      fontSize: 9,
+      color: '#CBD5E1',
+      strokeThickness: 2,
+    }).setOrigin(0.5);
+
+    badgeContainer.add([badgeBg, titleText, subText]);
+
+    this.tweens.add({
+      targets: badgeContainer,
+      alpha: { from: 1, to: 0 },
+      delay: 2400,
+      duration: 500,
+      ease: 'Power2',
+      onComplete: () => {
+        badgeContainer.destroy();
+      },
+    });
+  }
+
+  private setupInput(): void {
+    const kb = this.input.keyboard!;
+    const KC = Phaser.Input.Keyboard.KeyCodes;
+    kb.addCapture([
+      KC.W,
+      KC.A,
+      KC.S,
+      KC.D,
+      KC.E,
+      KC.R,
+      KC.UP,
+      KC.DOWN,
+      KC.LEFT,
+      KC.RIGHT,
+      KC.O,
+      KC.P,
+      KC.SPACE,
+    ]);
+    this.keys = {
+      p1Left: kb.addKey(KC.A),
+      p1Right: kb.addKey(KC.D),
+      p1Up: kb.addKey(KC.W),
+      p1Down: kb.addKey(KC.S),
+      p1Dash: kb.addKey(KC.E),
+      p1Shoot: kb.addKey(KC.R),
+
+      p2Left: kb.addKey(KC.LEFT),
+      p2Right: kb.addKey(KC.RIGHT),
+      p2Up: kb.addKey(KC.UP),
+      p2Down: kb.addKey(KC.DOWN),
+      p2Dash: kb.addKey(KC.O),
+      p2Shoot: kb.addKey(KC.P),
+    };
+
+    kb.on('keydown-ESC', () => {
+      sound.jump();
+      transitionWithShutter(this, 'TitleScene');
+    });
+
+    this.onWindowBlur = () => {
+      this.input.keyboard?.resetKeys();
+    };
+    this.onVisibilityChange = () => {
+      if (document.hidden) this.input.keyboard?.resetKeys();
+    };
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    kb.resetKeys();
+  }
+
+  private setupCollisions(): void {
+    const stripFighterFriction = (pair: Phaser.Types.Physics.Matter.MatterCollisionPair) => {
+      const a = pair.bodyA;
+      const b = pair.bodyB;
+      const aPlayer = a.label === 'player_1' || a.label === 'player_2';
+      const bPlayer = b.label === 'player_1' || b.label === 'player_2';
+      if (aPlayer || bPlayer) {
+        const mutablePair = pair as unknown as { friction: number; frictionStatic: number };
+        mutablePair.friction = 0;
+        mutablePair.frictionStatic = 0;
+      }
+    };
+
+    this.onCollisionActive = (event) => {
+      for (const pair of event.pairs) {
+        stripFighterFriction(pair);
+        this.checkGroundContact(pair.bodyA, pair.bodyB, pair.collision.normal);
+      }
+    };
+    this.onCollisionStart = (event) => {
+      for (const pair of event.pairs) {
+        stripFighterFriction(pair);
+        this.checkGroundContact(pair.bodyA, pair.bodyB, pair.collision.normal, true);
+        this.handlePairImpact(pair.bodyA, pair.bodyB);
+      }
+    };
+    this.matter.world.on('collisionactive', this.onCollisionActive);
+    this.matter.world.on('collisionstart', this.onCollisionStart);
+  }
+
+  private checkGroundContact(
+    bodyA: MatterJS.BodyType,
+    bodyB: MatterJS.BodyType,
+    normal: { x: number; y: number },
+    isStart = false
+  ): void {
+    const p1Body = this.p1.body;
+    const p2Body = this.p2.body;
+
+    const handleLanding = (
+      f: Fighter,
+      fBody: MatterJS.BodyType,
+      other: MatterJS.BodyType,
+      groundNX: number,
+      groundNY: number
+    ) => {
+      if (f.jumpLeaveMs > 0) return;
+      if (
+        other.label.startsWith('proj_') ||
+        other.label.startsWith('pickup_') ||
+        other.label === 'wall' ||
+        other.label === 'ceiling'
+      ) {
+        return;
+      }
+      // Precise Center-of-Mass horizontal footprint check: never grant ledge footing when CoM overhangs in empty air!
+      if (other.label !== 'ground') {
+        if (other.position.y <= fBody.position.y + PLAYER_SIZE * 0.42) return;
+        if (Math.abs(fBody.position.x - other.position.x) > BLOCK_SIZE * 0.5 + 4) {
+          return;
+        }
+      }
+
+      const wasAirborne = f.coyoteMs <= 0 && f.groundedFrames <= 0;
+      f.groundedFrames = 3;
+      f.groundNormalY = groundNY;
+      f.groundNormalX = groundNX;
+      f.groundVx = other.isStatic ? 0 : other.velocity.x;
+      f.onSolidFloor = other.label === 'ground';
+      f.groundBlock = other.label === 'ground' ? undefined : this.bodyToBlock.get(other.id);
+      if (other.label === 'block_ice') {
+        f.surfaceKind = 'ice';
+      } else if (other.label === 'block_snow') {
+        f.surfaceKind = 'snow';
+      } else {
+        f.surfaceKind = 'solid';
+      }
+      const prevVy60 = f.prevVy / STEP_VEL_SCALE;
+      if (isStart && wasAirborne && prevVy60 > 8.2) {
+        f.squintMs = Math.max(f.squintMs, 95);
+        f.airDragJitter = Phaser.Math.FloatBetween(-0.004, 0.01);
+        this.spawnBurst(
+          f.bodySprite.x,
+          f.bodySprite.y + PLAYER_SIZE * 0.45,
+          other.label === 'block_snow' ? COLORS.SNOW_BASE : COLORS.WHITE,
+          4
+        );
+        if (prevVy60 > 10.6) {
+          sound.bounce();
+          const block = this.bodyToBlock.get(other.id);
+          if (block && !block.destroyed) {
+            // Newton's 3rd Law: landing transfers weight-scaled downward impulse to supporting block
+            const stompForce = 0.028 * WEAPON_SPECS[f.weaponId].weight * Math.min(1.8, prevVy60 / 11);
+            if (!other.isStatic) {
+              block.sprite.setAwake();
+              this.tmpVec.x = 0;
+              this.tmpVec.y = stompForce;
+              this.matter.body.applyForce(other, other.position, this.tmpVec);
+            }
+            if (block.material === 'snow' || block.material === 'ice') {
+              this.damageBlock(block, 5, 0, stompForce * 0.5);
+            }
+          }
+        }
+      }
+    };
+
+    // Matter.js Collision.normal points FROM bodyB TOWARD bodyA:
+    // Require strong vertical component (|normal.y| > 0.68) so side/wall grazes never grant footing.
+    if (bodyA === p1Body && normal.y < -0.68) {
+      handleLanding(this.p1, p1Body, bodyB, normal.x, normal.y);
+    } else if (bodyB === p1Body && normal.y > 0.68) {
+      handleLanding(this.p1, p1Body, bodyA, -normal.x, -normal.y);
+    }
+
+    if (bodyA === p2Body && normal.y < -0.68) {
+      handleLanding(this.p2, p2Body, bodyB, normal.x, normal.y);
+    } else if (bodyB === p2Body && normal.y > 0.68) {
+      handleLanding(this.p2, p2Body, bodyA, -normal.x, -normal.y);
+    }
+  }
+
+  private handlePairImpact(bodyA: MatterJS.BodyType, bodyB: MatterJS.BodyType): void {
+    this.checkPickupCollision(bodyA, bodyB);
+    this.checkPickupCollision(bodyB, bodyA);
+    this.checkProjectileCollision(bodyA, bodyB);
+    this.checkProjectileCollision(bodyB, bodyA);
+    this.checkBlockFighterImpact(bodyA, bodyB);
+    this.checkBlockFighterImpact(bodyB, bodyA);
+
+    const p1Body = this.p1.body;
+    const p2Body = this.p2.body;
+    if ((bodyA === p1Body && bodyB === p2Body) || (bodyA === p2Body && bodyB === p1Body)) {
+      let specialHit = false;
+      if (this.p1.jetActiveMs > 0 && this.p1.jetHitCooldownMs <= 0) {
+        this.p1.jetHitCooldownMs = 300;
+        specialHit = true;
+        const dx = this.p2.bodySprite.x - this.p1.bodySprite.x;
+        const dy = this.p2.bodySprite.y - this.p1.bodySprite.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const jetKb = WEAPON_SPECS.jet.knockback;
+        this.applyHitToFighter(
+          this.p2,
+          WEAPON_SPECS.jet.damage,
+          (dx / len) * jetKb,
+          (dy / len) * jetKb * 0.65 - 0.02
+        );
+        sound.shotHeavy();
+      } else if (this.p1.dashActiveMs > 0 && this.p1.jetHitCooldownMs <= 0) {
+        this.p1.jetHitCooldownMs = 260;
+        specialHit = true;
+        const dx = this.p2.bodySprite.x - this.p1.bodySprite.x;
+        const dy = this.p2.bodySprite.y - this.p1.bodySprite.y;
+        const len = Math.hypot(dx, dy) || 1;
+        this.applyHitToFighter(
+          this.p2,
+          12,
+          (dx / len) * 0.058,
+          (dy / len) * 0.032 - 0.015
+        );
+        sound.bounce();
+      }
+
+      if (this.p2.jetActiveMs > 0 && this.p2.jetHitCooldownMs <= 0) {
+        this.p2.jetHitCooldownMs = 300;
+        specialHit = true;
+        const dx = this.p1.bodySprite.x - this.p2.bodySprite.x;
+        const dy = this.p1.bodySprite.y - this.p2.bodySprite.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const jetKb = WEAPON_SPECS.jet.knockback;
+        this.applyHitToFighter(
+          this.p1,
+          WEAPON_SPECS.jet.damage,
+          (dx / len) * jetKb,
+          (dy / len) * jetKb * 0.65 - 0.02
+        );
+        sound.shotHeavy();
+      } else if (this.p2.dashActiveMs > 0 && this.p2.jetHitCooldownMs <= 0) {
+        this.p2.jetHitCooldownMs = 260;
+        specialHit = true;
+        const dx = this.p1.bodySprite.x - this.p2.bodySprite.x;
+        const dy = this.p1.bodySprite.y - this.p2.bodySprite.y;
+        const len = Math.hypot(dx, dy) || 1;
+        this.applyHitToFighter(
+          this.p1,
+          12,
+          (dx / len) * 0.058,
+          (dy / len) * 0.032 - 0.015
+        );
+        sound.bounce();
+      }
+
+      // Prevent corner-graze angular spin & sky-catapulting between colliding fighters
+      if (!specialHit) {
+        // Law of Conservation of Momentum: elastic/Newtonian body bounce between colliding fighters
+        const dx = p2Body.position.x - p1Body.position.x;
+        const dy = p2Body.position.y - p1Body.position.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const nx = dx / dist;
+        const ny = dy / dist;
+
+        const fTransfer = computeNewtonianMomentumTransfer({
+          m1: p1Body.mass,
+          v1x: p1Body.velocity.x,
+          v1y: p1Body.velocity.y,
+          m2: p2Body.mass,
+          v2x: p2Body.velocity.x,
+          v2y: p2Body.velocity.y,
+          normalX: nx,
+          normalY: ny,
+          restitution: 0.38,
+          friction: 0.12,
+        });
+
+        if (fTransfer.impulse > 0.08) {
+          p1Body.positionPrev.x = p1Body.position.x - fTransfer.v1xNext;
+          p1Body.positionPrev.y = p1Body.position.y - fTransfer.v1yNext;
+          p1Body.velocity.x = fTransfer.v1xNext;
+          p1Body.velocity.y = fTransfer.v1yNext;
+
+          p2Body.positionPrev.x = p2Body.position.x - fTransfer.v2xNext;
+          p2Body.positionPrev.y = p2Body.position.y - fTransfer.v2yNext;
+          p2Body.velocity.x = fTransfer.v2xNext;
+          p2Body.velocity.y = fTransfer.v2yNext;
+        }
+
+        const capVy = -7.5 * STEP_VEL_SCALE;
+        this.matter.body.setAngularVelocity(p1Body, p1Body.angularVelocity * 0.2);
+        this.matter.body.setAngularVelocity(p2Body, p2Body.angularVelocity * 0.2);
+        if (p1Body.velocity.y < capVy && this.p1.knockbackMs <= 0) {
+          this.tmpVec.x = p1Body.velocity.x;
+          this.tmpVec.y = capVy;
+          this.matter.body.setVelocity(p1Body, this.tmpVec);
+        }
+        if (p2Body.velocity.y < capVy && this.p2.knockbackMs <= 0) {
+          this.tmpVec.x = p2Body.velocity.x;
+          this.tmpVec.y = capVy;
+          this.matter.body.setVelocity(p2Body, this.tmpVec);
+        }
+      }
+    }
+  }
+
+  private checkBlockFighterImpact(
+    fighterBody: MatterJS.BodyType,
+    blockBody: MatterJS.BodyType
+  ): void {
+    const f = this.getFighterByBody(fighterBody);
+    const tb = this.bodyToBlock.get(blockBody.id);
+    if (!f || f.dead || !tb || tb.destroyed) return;
+
+    const relVx60 = (blockBody.velocity.x - fighterBody.velocity.x) / STEP_VEL_SCALE;
+    const relVy60 = (blockBody.velocity.y - fighterBody.velocity.y) / STEP_VEL_SCALE;
+    const relSpeed60 = Math.hypot(relVx60, relVy60);
+
+    // Dashing fighter bashes fragile/loose blocks
+    if (f.dashActiveMs > 0 && relSpeed60 > 4.5) {
+      const dx = tb.sprite.x - f.bodySprite.x;
+      const dy = tb.sprite.y - f.bodySprite.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const bashForce = 0.042 * WEAPON_SPECS[f.weaponId].weight;
+      this.damageBlock(tb, 24, (dx / len) * bashForce, (dy / len) * bashForce);
+      sound.bounce();
+      return;
+    }
+
+    // 2D Newtonian Conservation of Momentum between fighter and loose/dynamic blocks
+    if (!blockBody.isStatic) {
+      const dx = blockBody.position.x - fighterBody.position.x;
+      const dy = blockBody.position.y - fighterBody.position.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nx = dx / dist;
+      const ny = dy / dist;
+
+      const mTransfer = computeNewtonianMomentumTransfer({
+        m1: fighterBody.mass,
+        v1x: fighterBody.velocity.x,
+        v1y: fighterBody.velocity.y,
+        m2: blockBody.mass,
+        v2x: blockBody.velocity.x,
+        v2y: blockBody.velocity.y,
+        normalX: nx,
+        normalY: ny,
+        restitution: 0.32,
+        friction: 0.15,
+      });
+
+      if (mTransfer.impulse > 0.05) {
+        tb.sprite.setAwake();
+        fighterBody.positionPrev.x = fighterBody.position.x - mTransfer.v1xNext;
+        fighterBody.positionPrev.y = fighterBody.position.y - mTransfer.v1yNext;
+        fighterBody.velocity.x = mTransfer.v1xNext;
+        fighterBody.velocity.y = mTransfer.v1yNext;
+
+        blockBody.positionPrev.x = blockBody.position.x - mTransfer.v2xNext;
+        blockBody.positionPrev.y = blockBody.position.y - mTransfer.v2yNext;
+        blockBody.velocity.x = mTransfer.v2xNext;
+        blockBody.velocity.y = mTransfer.v2yNext;
+
+        if (mTransfer.impulse > 1.2) {
+          sound.bounce();
+        }
+      }
+    }
+
+    // Fast-moving loose block impacts fighter with mass-scaled momentum
+    if (!blockBody.isStatic && f.blockImpactCooldownMs <= 0) {
+      const blockSpeed60 = Math.hypot(blockBody.velocity.x, blockBody.velocity.y) / STEP_VEL_SCALE;
+      if (blockSpeed60 > 5.2 && relSpeed60 > 5.8) {
+        f.blockImpactCooldownMs = 340;
+        const impact = computeCollisionImpact(relSpeed60, blockBody.mass, fighterBody.mass);
+        const nx = relVx60 / relSpeed60;
+        const ny = relVy60 / relSpeed60;
+        this.applyHitToFighter(
+          f,
+          impact.damage,
+          nx * impact.impulseScale,
+          (ny - 0.12) * impact.impulseScale * 0.75
+        );
+        this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.STONE_LIGHT, 5);
+        sound.shotLight();
+      }
+    }
+  }
+
+  private checkPickupCollision(pickupBody: MatterJS.BodyType, other: MatterJS.BodyType): void {
+    const pickup = this.bodyToPickup.get(pickupBody.id);
+    if (!pickup || pickup.destroyed) return;
+    const fighter = this.getFighterByBody(other);
+    if (!fighter || fighter.dead) return;
+
+    pickup.destroyed = true;
+    sound.pickup();
+    if (pickup.type === 'shield') {
+      fighter.shieldMs = SHIELD_DURATION_MS;
+      this.spawnBurst(pickup.sprite.x, pickup.sprite.y, COLORS.SHIELD_CYAN, 8);
+    } else if (pickup.type === 'energy') {
+      fighter.overdriveMs = OVERDRIVE_DURATION_MS;
+      fighter.energy = MAX_ENERGY;
+      fighter.energyRegenDelayMs = 0;
+      this.spawnBurst(pickup.sprite.x, pickup.sprite.y, COLORS.ENERGY_YELLOW, 8);
+    } else {
+      fighter.hp = Math.min(PLAYER_MAX_HP, fighter.hp + 55);
+      fighter.hpGhost = Math.max(fighter.hpGhost, fighter.hp);
+      this.spawnBurst(pickup.sprite.x, pickup.sprite.y, 0x2ad943, 8);
+    }
+    this.bodyToPickup.delete(pickupBody.id);
+    pickup.sprite.destroy();
+  }
+
+  private checkProjectileCollision(projBody: MatterJS.BodyType, other: MatterJS.BodyType): void {
+    const proj = this.bodyToProj.get(projBody.id);
+    if (!proj || proj.destroyed) return;
+
+    const hitFighter = this.getFighterByBody(other);
+    const hitBlock = this.bodyToBlock.get(other.id);
+
+    if (hitFighter && !hitFighter.dead) {
+      if (hitFighter.id === proj.ownerId && proj.armDelayMs > 0) return;
+      const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y) / STEP_VEL_SCALE;
+      if ((proj.kind === 'boulder' || proj.kind === 'piano') && speed60 < 3.5) {
+        return;
+      }
+
+      const dirX = projBody.velocity.x >= 0 ? 1 : -1;
+      const vxNorm = speed60 > 0.1 ? projBody.velocity.x / (speed60 * STEP_VEL_SCALE) : dirX;
+      const vyNorm = speed60 > 0.1 ? projBody.velocity.y / (speed60 * STEP_VEL_SCALE) : -0.2;
+
+      if (proj.kind === 'rocket') {
+        this.detonateRocket(proj);
+        return;
+      }
+
+      if (proj.kind === 'cage') {
+        hitFighter.cagedMs = CAGE_DURATION_MS;
+      }
+
+      this.applyHitToFighter(
+        hitFighter,
+        proj.damage,
+        vxNorm * proj.knockback,
+        (vyNorm - 0.25) * proj.knockback
+      );
+
+      if (proj.kind === 'plasma') {
+        sound.bounce();
+        proj.armDelayMs = 180;
+        return;
+      }
+      if (proj.kind === 'boulder' || proj.kind === 'piano') {
+        sound.shotHeavy();
+        proj.armDelayMs = 350;
+        return;
+      }
+      this.destroyProjectile(proj);
+      return;
+    }
+
+    if (hitBlock && !hitBlock.destroyed) {
+      if (proj.kind === 'rocket') {
+        this.detonateRocket(proj);
+        return;
+      }
+      if (proj.kind === 'plasma') {
+        sound.bounce();
+        this.damageBlock(
+          hitBlock,
+          11,
+          (projBody.velocity.x / STEP_VEL_SCALE) * 0.004,
+          (projBody.velocity.y / STEP_VEL_SCALE) * 0.004
+        );
+        return;
+      }
+      if (proj.kind === 'boulder' || proj.kind === 'piano') {
+        const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y) / STEP_VEL_SCALE;
+        if (speed60 > 4.5) {
+          this.damageBlock(
+            hitBlock,
+            proj.kind === 'piano' ? 38 : 22,
+            (projBody.velocity.x / STEP_VEL_SCALE) * 0.006,
+            (projBody.velocity.y / STEP_VEL_SCALE) * 0.006
+          );
+        }
+        return;
+      }
+      const blockDmg = proj.kind === 'sniper' ? 32 : proj.kind === 'handgun' ? 16 : 9;
+      this.damageBlock(
+        hitBlock,
+        blockDmg,
+        (projBody.velocity.x / STEP_VEL_SCALE) * 0.0035,
+        (projBody.velocity.y / STEP_VEL_SCALE) * 0.0035
+      );
+      this.spawnBurst(
+        proj.sprite.x,
+        proj.sprite.y,
+        proj.kind === 'smg' ? COLORS.SHIELD_CYAN : 0xffe442,
+        4
+      );
+      this.destroyProjectile(proj);
+      return;
+    }
+
+    const otherProj = this.bodyToProj.get(other.id);
+    if (otherProj && !otherProj.destroyed && otherProj !== proj) {
+      if (proj.kind === 'rocket') {
+        this.detonateRocket(proj);
+        return;
+      }
+      if (otherProj.kind === 'rocket') {
+        this.detonateRocket(otherProj);
+        return;
+      }
+      const projHeavy =
+        proj.kind === 'boulder' ||
+        proj.kind === 'piano' ||
+        proj.kind === 'cage' ||
+        proj.kind === 'plasma';
+      const otherHeavy =
+        otherProj.kind === 'boulder' ||
+        otherProj.kind === 'piano' ||
+        otherProj.kind === 'cage' ||
+        otherProj.kind === 'plasma';
+
+      if (projHeavy && otherHeavy) {
+        sound.bounce();
+        this.spawnBurst(
+          (proj.sprite.x + otherProj.sprite.x) * 0.5,
+          (proj.sprite.y + otherProj.sprite.y) * 0.5,
+          COLORS.WHITE,
+          5
+        );
+        return;
+      }
+      if (!projHeavy && otherHeavy) {
+        this.spawnBurst(proj.sprite.x, proj.sprite.y, 0xffe442, 4);
+        this.destroyProjectile(proj);
+        return;
+      }
+    }
+
+    if (other.label === 'wall' || other.label === 'ceiling' || other.label === 'ground') {
+      if (proj.kind === 'rocket') {
+        this.detonateRocket(proj);
+      } else if (proj.kind === 'plasma' || proj.kind === 'boulder' || proj.kind === 'piano' || proj.kind === 'cage') {
+        if (proj.kind === 'plasma') sound.bounce();
+      } else {
+        this.spawnBurst(
+          proj.sprite.x,
+          proj.sprite.y,
+          proj.kind === 'smg' ? COLORS.SHIELD_CYAN : 0xffe442,
+          4
+        );
+        this.destroyProjectile(proj);
+      }
+    }
+  }
+
+  private getFighterByBody(body: MatterJS.BodyType): Fighter | null {
+    if (body === (this.p1.bodySprite.body as MatterJS.BodyType)) return this.p1;
+    if (body === (this.p2.bodySprite.body as MatterJS.BodyType)) return this.p2;
+    return null;
+  }
+
+  private applyHitToFighter(
+    fighter: Fighter,
+    baseDamage: number,
+    impulseX: number,
+    impulseY: number
+  ): void {
+    if (fighter.dead) return;
+    const rawMag = Math.hypot(impulseX, impulseY);
+    const { damage, knockback } = computeDamageAndKnockback(
+      baseDamage,
+      rawMag,
+      fighter.shieldMs > 0
+    );
+    const weightResist = 1 / Math.pow(WEAPON_SPECS[fighter.weaponId].weight, 0.7);
+    const scale = (rawMag > 0 ? knockback / rawMag : 1) * weightResist;
+
+    fighter.hp = Math.max(0, fighter.hp - damage);
+    fighter.squintMs = 220;
+    fighter.knockbackMs = Math.max(
+      fighter.knockbackMs,
+      Math.min(340, Math.max(120, Math.round(rawMag * 2800)))
+    );
+    const body = fighter.body;
+    const ix = impulseX * scale;
+    const iy = impulseY * scale;
+    const vx60 = body.velocity.x / STEP_VEL_SCALE;
+    const vy60 = body.velocity.y / STEP_VEL_SCALE;
+    const nextVx60 = Math.max(-17.5, Math.min(17.5, vx60 + ix * 84));
+    const lift = vy60 < -5.5 ? 0 : -0.65 * weightResist;
+    const nextVy60 = Math.max(-14.0, Math.min(16.5, vy60 + iy * 84 + lift));
+    this.tmpVec.x = nextVx60 * STEP_VEL_SCALE;
+    this.tmpVec.y = nextVy60 * STEP_VEL_SCALE;
+    this.matter.body.setVelocity(body, this.tmpVec);
+    this.matter.body.setAngularVelocity(
+      body,
+      Math.max(
+        -0.08 * STEP_VEL_SCALE,
+        Math.min(
+          0.08 * STEP_VEL_SCALE,
+          body.angularVelocity * 0.5 + (impulseX >= 0 ? 0.05 : -0.05) * STEP_VEL_SCALE
+        )
+      )
+    );
+
+    if (baseDamage >= 25) {
+      this.hitstopMs = 45;
+      this.cameras.main.shake(110, 0.008);
+    }
+  }
+
+  private damageBlock(
+    tb: TerrainBlock,
+    damage: number,
+    impulseX = 0,
+    impulseY = 0
+  ): void {
+    if (tb.destroyed) return;
+    tb.hp -= damage;
+
+    const body = tb.body;
+    if (!body.isStatic) {
+      tb.sprite.setAwake();
+      if (impulseX !== 0 || impulseY !== 0) {
+        this.tmpVec.x = impulseX;
+        this.tmpVec.y = impulseY;
+        this.matter.body.applyForce(body, body.position, this.tmpVec);
+      }
+    }
+
+    if ((tb.material === 'ice' || tb.material === 'snow') && tb.hp <= tb.maxHp * 0.55) {
+      if (body.isStatic) {
+        this.matter.body.setStatic(body, false);
+        this.matter.body.setInertia(body, body.inertia * 1.35);
+      }
+      tb.sprite.setAwake();
+      this.breakBlockConstraints(tb);
+    }
+
+    if (tb.material === 'stone' && !tb.damaged && tb.hp <= tb.maxHp * 0.6) {
+      tb.damaged = true;
+      tb.sprite.setTexture('block_stone_damaged');
+      if (body.isStatic) {
+        this.matter.body.setStatic(body, false);
+        this.matter.body.setInertia(body, body.inertia * 1.35);
+      }
+      tb.sprite.setAwake();
+    }
+
+    if (tb.hp <= 0) {
+      this.destroyBlock(tb);
+    }
+  }
+
+  private breakBlockConstraints(tb: TerrainBlock): void {
+    for (let i = 0; i < tb.joints.length; i++) {
+      const j = tb.joints[i];
+      if (!j.broken) {
+        j.broken = true;
+        this.matter.world.removeConstraint(j.constraint);
+      }
+    }
+    tb.joints.length = 0;
+  }
+
+  private updateBlockJoints(): void {
+    for (let i = this.joints.length - 1; i >= 0; i--) {
+      const j = this.joints[i];
+      if (j.broken || j.a.destroyed || j.b.destroyed) {
+        if (!j.broken) {
+          j.broken = true;
+          this.matter.world.removeConstraint(j.constraint);
+        }
+        const last = this.joints.length - 1;
+        if (i !== last) this.joints[i] = this.joints[last];
+        this.joints.pop();
+        continue;
+      }
+
+      if (j.a.body.isSleeping && j.b.body.isSleeping) continue;
+      const stress = computeJointStress(
+        j.a.body.position.x,
+        j.a.body.position.y,
+        j.b.body.position.x,
+        j.b.body.position.y,
+        j.restLen,
+        j.maxStretchPx
+      );
+      if (stress.snapped) {
+        j.broken = true;
+        this.matter.world.removeConstraint(j.constraint);
+        j.a.sprite.setAwake();
+        j.b.sprite.setAwake();
+        this.spawnBurst(
+          (j.a.body.position.x + j.b.body.position.x) * 0.5,
+          (j.a.body.position.y + j.b.body.position.y) * 0.5,
+          COLORS.WHITE,
+          3
+        );
+        const last = this.joints.length - 1;
+        if (i !== last) this.joints[i] = this.joints[last];
+        this.joints.pop();
+      }
+    }
+  }
+
+  private destroyBlock(tb: TerrainBlock): void {
+    if (tb.destroyed) return;
+    tb.destroyed = true;
+    this.bodyToBlock.delete(tb.body.id);
+    this.breakBlockConstraints(tb);
+
+    if (tb.pillarGroup) {
+      for (let i = 0; i < this.blocks.length; i++) {
+        const other = this.blocks[i];
+        if (!other.destroyed && other.pillarGroup === tb.pillarGroup && other.sprite.y <= tb.sprite.y) {
+          const ob = other.body;
+          if (ob.isStatic) {
+            this.matter.body.setStatic(ob, false);
+            this.matter.body.setInertia(ob, ob.inertia * 1.35);
+          }
+          other.sprite.setAwake();
+        }
+      }
+    }
+
+    const color =
+      tb.material === 'wood'
+        ? COLORS.WOOD_BASE
+        : tb.material === 'ice'
+          ? COLORS.ICE_BASE
+          : tb.material === 'snow'
+            ? COLORS.SNOW_BASE
+            : COLORS.STONE_DAMAGED_BASE;
+    this.spawnBurst(tb.sprite.x, tb.sprite.y, color, 8);
+    this.matter.world.remove(tb.body);
+    tb.sprite.destroy();
+  }
+
+  private isShieldedByStoneCover(ax: number, ay: number, bx: number, by: number): boolean {
+    const halfStone = BLOCK_SIZE * 0.48;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
+      if (tb.destroyed || tb.material !== 'stone') continue;
+      if (segmentIntersectsAABB(ax, ay, bx, by, tb.sprite.x, tb.sprite.y, halfStone, halfStone) !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private detonateRocket(proj: Projectile): void {
+    if (proj.destroyed) return;
+    const ex = proj.sprite.x;
+    const ey = proj.sprite.y;
+    this.destroyProjectile(proj);
+    sound.explosion();
+    this.cameras.main.shake(180, 0.013);
+    this.hitstopMs = 50;
+
+    this.spawnBurst(ex, ey, COLORS.BURN_ORANGE, 14);
+    this.spawnBurst(ex, ey, COLORS.ENERGY_YELLOW, 8);
+
+    const blastRadius = 135;
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const tb = this.blocks[i];
+      if (tb.destroyed) continue;
+      const dx = tb.sprite.x - ex;
+      const dy = tb.sprite.y - ey;
+      if (Math.abs(dx) > blastRadius || Math.abs(dy) > blastRadius) continue;
+      const dist = Math.hypot(dx, dy);
+      if (dist < blastRadius) {
+        const falloff = 1 - dist / blastRadius;
+        if (tb.material === 'wood' || tb.material === 'ice') {
+          this.breakBlockConstraints(tb);
+        }
+        const nx = dist > 1 ? dx / dist : 0;
+        const ny = dist > 1 ? dy / dist : -1;
+        this.damageBlock(tb, 62 * falloff, nx * 0.08 * falloff, ny * 0.08 * falloff);
+      }
+    }
+
+    for (const f of [this.p1, this.p2]) {
+      if (f.dead) continue;
+      const dx = f.bodySprite.x - ex;
+      const dy = f.bodySprite.y - ey;
+      const dist = Math.hypot(dx, dy);
+      if (dist < blastRadius + 20) {
+        const coverMod = this.isShieldedByStoneCover(ex, ey, f.bodySprite.x, f.bodySprite.y)
+          ? 0.4
+          : 1;
+        const falloff = Math.max(0.25, 1 - dist / (blastRadius + 20)) * coverMod;
+        const nx = dist > 1 ? dx / dist : 0;
+        const ny = dist > 1 ? dy / dist : -1;
+        this.applyHitToFighter(
+          f,
+          Math.round(WEAPON_SPECS.rocket.damage * falloff),
+          nx * 0.105 * falloff,
+          (ny - 0.3) * 0.105 * falloff
+        );
+        if (f.id !== proj.ownerId && coverMod > 0.5) {
+          f.burnMs = BURN_DURATION_MS;
+        }
+      }
+    }
+  }
+
+  private destroyProjectile(proj: Projectile): void {
+    if (proj.destroyed) return;
+    proj.destroyed = true;
+    const body = proj.sprite.body as MatterJS.BodyType;
+    this.bodyToProj.delete(body.id);
+    proj.sprite.destroy();
+  }
+
+  public update(_time: number, rawDelta: number): void {
+    this.fpsFrameCount++;
+    this.fpsSampleMs += rawDelta;
+    if (this.fpsSampleMs >= 500) {
+      this.currentFps = (this.fpsFrameCount * 1000) / this.fpsSampleMs;
+      this.fpsFrameCount = 0;
+      this.fpsSampleMs = 0;
+    }
+
+    const dtMs = Math.min(rawDelta, 50);
+    if (this.hitstopMs > 0) {
+      this.hitstopMs -= dtMs;
+      this.updateParticles(dtMs / 1000);
+      this.syncBodyDataset();
+      return;
+    }
+
+    const timeScale = this.koSlowMoMs > 0 ? 0.45 : 1;
+    if (this.koSlowMoMs > 0) this.koSlowMoMs = Math.max(0, this.koSlowMoMs - dtMs);
+    const simDtMs = dtMs * timeScale;
+    const dtSec = simDtMs / 1000;
+
+    // Latch edge-triggered presses so sub-11ms render frames (120/144Hz) never drop inputs
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p1Up)) this.latchP1.upJust = true;
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p1Dash)) this.latchP1.dashJust = true;
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p1Shoot)) this.latchP1.shootJust = true;
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p2Up)) this.latchP2.upJust = true;
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p2Dash)) this.latchP2.dashJust = true;
+    if (Phaser.Input.Keyboard.JustDown(this.keys.p2Shoot)) this.latchP2.shootJust = true;
+
+    const p1Held = {
+      left: this.keys.p1Left.isDown,
+      right: this.keys.p1Right.isDown,
+      up: this.keys.p1Up.isDown,
+      down: this.keys.p1Down.isDown,
+      shootHeld: this.keys.p1Shoot.isDown,
+    };
+    const p2Held = {
+      left: this.keys.p2Left.isDown,
+      right: this.keys.p2Right.isDown,
+      up: this.keys.p2Up.isDown,
+      down: this.keys.p2Down.isDown,
+      shootHeld: this.keys.p2Shoot.isDown,
+    };
+
+    // Fixed 90Hz Matter.js accumulator (up to 4 substeps) so fighter control & gravity stay locked together
+    this.physicsAccumMs += simDtMs;
+    let steps = 0;
+    while (this.physicsAccumMs >= FIXED_STEP_MS && steps < 4) {
+      this.windState = computeWindStep(
+        this.windState,
+        FIXED_STEP_MS,
+        this.blueprint.hasSnowWeather ? 0.45 : 0.18
+      );
+      this.stepFighterPhysics(this.p1, FIXED_STEP_MS, {
+        ...p1Held,
+        upJust: this.latchP1.upJust,
+        dashJust: this.latchP1.dashJust,
+        shootJust: this.latchP1.shootJust,
+      });
+      this.stepFighterPhysics(this.p2, FIXED_STEP_MS, {
+        ...p2Held,
+        upJust: this.latchP2.upJust,
+        dashJust: this.latchP2.dashJust,
+        shootJust: this.latchP2.shootJust,
+      });
+      this.latchP1.upJust = false;
+      this.latchP1.dashJust = false;
+      this.latchP1.shootJust = false;
+      this.latchP2.upJust = false;
+      this.latchP2.dashJust = false;
+      this.latchP2.shootJust = false;
+
+      this.matter.world.step(FIXED_STEP_MS);
+      this.updateBlockJoints();
+      this.physicsAccumMs -= FIXED_STEP_MS;
+      steps++;
+    }
+    if (this.physicsAccumMs > FIXED_STEP_MS * 2) {
+      this.physicsAccumMs = FIXED_STEP_MS;
+    }
+
+    this.syncFighterVisuals(this.p1, simDtMs);
+    this.syncFighterVisuals(this.p2, simDtMs);
+
+    this.sweepFallenBlocks();
+    this.updateProjectiles(simDtMs);
+    this.updateFlames(simDtMs, dtSec);
+    this.updatePickups(simDtMs);
+    this.updateParticles(dtSec);
+    this.updateBeam(simDtMs);
+    this.updateWeather(dtSec);
+    this.drawAimIndicator();
+    this.drawHudIfDirty();
+    this.syncBodyDataset();
+
+    if (!this.roundEnded) {
+      const outcome = checkRoundOutcome(
+        this.p1.hp,
+        this.p1.bodySprite.y,
+        this.p2.hp,
+        this.p2.bodySprite.y
+      );
+      if (outcome !== 'none') {
+        this.handleRoundEnd(outcome);
+      }
+    }
+  }
+
+  private sweepFallenBlocks(): void {
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const tb = this.blocks[i];
+      if (tb.destroyed || tb.sprite.y > GAME_HEIGHT + 120) {
+        if (!tb.destroyed) {
+          tb.destroyed = true;
+          this.bodyToBlock.delete((tb.sprite.body as MatterJS.BodyType).id);
+          this.breakBlockConstraints(tb);
+          this.matter.world.remove(tb.body);
+          tb.sprite.destroy();
+        }
+        // O(1) swap-pop
+        const last = this.blocks.length - 1;
+        if (i !== last) this.blocks[i] = this.blocks[last];
+        this.blocks.pop();
+      }
+    }
+  }
+
+  private computeSupportSpan(
+    fighterX: number,
+    feetY: number
+  ): { found: boolean; minX: number; maxX: number } {
+    const halfBlock = BLOCK_SIZE * 0.5;
+    const reachX = halfBlock + PLAYER_SIZE * 0.52;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let found = false;
+
+    for (let b = 0; b < this.blocks.length; b++) {
+      const tb = this.blocks[b];
+      if (tb.destroyed) continue;
+      const blockTop = tb.sprite.y - halfBlock;
+      if (Math.abs(blockTop - feetY) > 11) continue;
+      if (Math.abs(tb.sprite.x - fighterX) > reachX) continue;
+      found = true;
+      const left = tb.sprite.x - halfBlock;
+      const right = tb.sprite.x + halfBlock;
+      if (left < minX) minX = left;
+      if (right > maxX) maxX = right;
+    }
+
+    return { found, minX, maxX };
+  }
+
+  private stepFighterPhysics(
+    f: Fighter,
+    dtMs: number,
+    input: {
+      left: boolean;
+      right: boolean;
+      up: boolean;
+      upJust: boolean;
+      down: boolean;
+      dashJust: boolean;
+      shootHeld: boolean;
+      shootJust: boolean;
+    }
+  ): void {
+    const body = f.body;
+    f.prevVy = body.velocity.y;
+
+    // Failsafe clamp against invisible side barriers so recoil/dash never tunnels off-screen
+    const minX = PLAYER_SIZE * 0.5 + 2;
+    const maxX = GAME_WIDTH - PLAYER_SIZE * 0.5 - 2;
+    if (body.position.x < minX) {
+      this.tmpVec.x = minX;
+      this.tmpVec.y = body.position.y;
+      this.matter.body.setPosition(body, this.tmpVec);
+      if (body.velocity.x < 0) {
+        const vx = f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0;
+        body.positionPrev.x = body.position.x - vx;
+        body.velocity.x = vx;
+      }
+    } else if (body.position.x > maxX) {
+      this.tmpVec.x = maxX;
+      this.tmpVec.y = body.position.y;
+      this.matter.body.setPosition(body, this.tmpVec);
+      if (body.velocity.x > 0) {
+        const vx = f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0;
+        body.positionPrev.x = body.position.x - vx;
+        body.velocity.x = vx;
+      }
+    }
+
+    if (f.jumpLeaveMs > 0) f.jumpLeaveMs -= dtMs;
+
+    // Ground floor failsafe so fighters resting on bottom floor always register grounded
+    const vy60 = body.velocity.y / STEP_VEL_SCALE;
+    if (
+      this.blueprint.hasGroundFloor &&
+      f.jumpLeaveMs <= 0 &&
+      Math.abs(vy60) < 0.85 &&
+      body.position.y >= GAME_HEIGHT - GROUND_HEIGHT - PLAYER_SIZE * 0.5 - 3
+    ) {
+      f.groundedFrames = Math.max(f.groundedFrames, 2);
+      f.surfaceKind = 'solid';
+      f.groundNormalY = -1;
+      f.groundNormalX = 0;
+      f.groundVx = 0;
+      f.onSolidFloor = true;
+      f.groundBlock = undefined;
+    }
+
+    if (f.groundedFrames > 0) {
+      f.groundedFrames--;
+      f.coyoteMs = 145;
+    } else if (f.coyoteMs > 0) {
+      f.coyoteMs -= dtMs;
+      if (f.coyoteMs <= 0) {
+        f.surfaceKind = 'solid';
+        f.groundNormalY = -1;
+        f.groundNormalX = 0;
+        f.groundVx = 0;
+        f.groundBlock = undefined;
+        f.onSolidFloor = false;
+      }
+    }
+    let isGrounded = f.coyoteMs > 0 && f.jumpLeaveMs <= 0;
+
+    if (f.fireCooldownMs > 0) f.fireCooldownMs -= dtMs;
+    if (f.dashCooldownMs > 0) f.dashCooldownMs -= dtMs;
+    if (f.dashActiveMs > 0) f.dashActiveMs -= dtMs;
+    if (f.knockbackMs > 0) f.knockbackMs -= dtMs;
+    if (f.blockImpactCooldownMs > 0) f.blockImpactCooldownMs -= dtMs;
+    if (f.bodyBashCooldownMs > 0) f.bodyBashCooldownMs -= dtMs;
+    if (input.upJust) {
+      f.jumpBufferMs = 150;
+    } else if (f.jumpBufferMs > 0) {
+      f.jumpBufferMs -= dtMs;
+    }
+    if (f.squintMs > 0) f.squintMs -= dtMs;
+    if (f.jetActiveMs > 0) f.jetActiveMs -= dtMs;
+    if (f.jetHitCooldownMs > 0) f.jetHitCooldownMs -= dtMs;
+    if (f.shieldMs > 0) f.shieldMs = Math.max(0, f.shieldMs - dtMs);
+    if (f.overdriveMs > 0) f.overdriveMs = Math.max(0, f.overdriveMs - dtMs);
+    if (f.cagedMs > 0) f.cagedMs = Math.max(0, f.cagedMs - dtMs);
+
+    if (f.burnMs > 0) {
+      f.burnMs = Math.max(0, f.burnMs - dtMs);
+      f.burnTickMs += dtMs;
+      if (f.burnTickMs >= 320 && !f.dead && !this.roundEnded) {
+        f.burnTickMs = 0;
+        f.hp = Math.max(0, f.hp - 2);
+      }
+      if (Math.random() < 0.25) {
+        this.spawnBurst(
+          f.bodySprite.x + Phaser.Math.Between(-20, 20),
+          f.bodySprite.y + Phaser.Math.Between(-20, 20),
+          Math.random() < 0.5 ? COLORS.BURN_ORANGE : COLORS.ENERGY_YELLOW,
+          1
+        );
+      }
+    }
+
+    // Unified Energy regeneration (shared by weapon ammo + dashes)
+    const energyStep = computeEnergyStep({
+      energy: f.energy,
+      maxEnergy: MAX_ENERGY,
+      regenDelayMs: f.energyRegenDelayMs,
+      dtMs,
+      overdriveMs: f.overdriveMs,
+      isGrounded,
+      isMoving: input.left || input.right,
+    });
+    f.energy = energyStep.nextEnergy;
+    f.energyRegenDelayMs = energyStep.nextRegenDelayMs;
+
+    if (!f.dead && !this.roundEnded) {
+      const moveFactor = (f.cagedMs > 0 ? 0.56 : 1) * (f.overdriveMs > 0 ? 1.12 : 1);
+      const moveDir = ((input.right ? 1 : 0) - (input.left ? 1 : 0)) as -1 | 0 | 1;
+      if (moveDir !== 0) {
+        f.facing = moveDir;
+      }
+
+      // Physics Law 1: Center-of-Mass Static Equilibrium on platform edges
+      const hitHalf = (PLAYER_SIZE - 4) * 0.5;
+      const support = this.computeSupportSpan(body.position.x, body.position.y + hitHalf);
+      let edgeTipAngle = 0;
+      let edgeSlipVx60 = 0;
+      if (support.found && !f.onSolidFloor) {
+        const eq = computeEdgeEquilibrium({
+          playerX: body.position.x,
+          supportMinX: support.minX,
+          supportMaxX: support.maxX,
+          onSolidFloor: false,
+        });
+        edgeTipAngle = eq.tipAngleRad;
+        if (!eq.hasSupport) {
+          // CoM has passed the ledge support edge: lose footing, tilt outward, and fall cleanly
+          f.groundedFrames = 0;
+          f.coyoteMs = Math.min(f.coyoteMs, 25);
+          isGrounded = false;
+          edgeSlipVx60 = eq.slipVx;
+          if (Math.abs(vy60) < 0.2) {
+            const dropVy = Math.max(body.velocity.y, 0.35 * STEP_VEL_SCALE);
+            body.positionPrev.y = body.position.y - dropVy;
+            body.velocity.y = dropVy;
+          }
+        }
+      }
+
+      const weaponWeight = WEAPON_SPECS[f.weaponId].weight;
+      const hasExternalMomentum =
+        f.dashActiveMs > 0 || f.jetActiveMs > 0 || f.knockbackMs > 0;
+      const relVx60 = (isGrounded ? body.velocity.x - f.groundVx : body.velocity.x) / STEP_VEL_SCALE;
+      const groundSlopeSign: -1 | 0 | 1 =
+        Math.abs(f.groundNormalX) > 0.04 ? (Math.sign(f.groundNormalX) as -1 | 1) : 0;
+
+      const moveStep = computeMovementStep({
+        moveDir,
+        downHeld: input.down,
+        vx: relVx60,
+        vy: vy60,
+        isGrounded,
+        surface: f.surfaceKind,
+        moveFactor,
+        hasExternalMomentum,
+        weight: weaponWeight,
+        airDragJitter: f.airDragJitter,
+        windVx: this.windState.currentVx,
+        groundNormalY: f.groundNormalY,
+        groundSlopeSign,
+        dtMs,
+      });
+
+      let targetVx60 = moveStep.nextVx;
+      if (edgeSlipVx60 !== 0) {
+        const dir = Math.sign(edgeSlipVx60);
+        if (Math.sign(targetVx60) !== dir || Math.abs(targetVx60) < Math.abs(edgeSlipVx60)) {
+          targetVx60 = edgeSlipVx60;
+        }
+      }
+
+      // Check if fighter is pressing into a vertical wall/block obstacle in front of them
+      let blockedHoriz = false;
+      if (moveDir !== 0) {
+        const halfBlock = BLOCK_SIZE * 0.5;
+        const fighterReach = hitHalf + halfBlock + 2.5;
+        const fighterFeetY = body.position.y + hitHalf;
+        const fighterHeadY = body.position.y - hitHalf;
+        for (let b = 0; b < this.blocks.length; b++) {
+          const tb = this.blocks[b];
+          if (tb.destroyed) continue;
+          const dx = tb.sprite.x - body.position.x;
+          if (Math.sign(dx) !== moveDir) continue;
+          if (Math.abs(dx) > fighterReach) continue;
+          const bTop = tb.sprite.y - halfBlock;
+          const bBottom = tb.sprite.y + halfBlock;
+          const verticalOverlap = Math.min(fighterFeetY, bBottom) - Math.max(fighterHeadY, bTop);
+          if (verticalOverlap > 6) {
+            if (tb.body.isStatic) {
+              blockedHoriz = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // Physics Law 2: Strict vector independence — update ONLY X Verlet history so vertical gravity is untouched!
+      const desiredStepVx =
+        blockedHoriz && Math.sign(targetVx60) === moveDir
+          ? 0
+          : (isGrounded ? f.groundVx : 0) + targetVx60 * STEP_VEL_SCALE;
+      if (blockedHoriz && Math.sign(body.velocity.x) === moveDir) {
+        body.positionPrev.x = body.position.x;
+        body.velocity.x = 0;
+      } else if (Math.abs(desiredStepVx - body.velocity.x) > 1e-4) {
+        body.positionPrev.x = body.position.x - desiredStepVx;
+        body.velocity.x = desiredStepVx;
+      }
+      if (moveStep.forceY !== 0) {
+        this.tmpVec.x = 0;
+        this.tmpVec.y = moveStep.forceY;
+        this.matter.body.applyForce(body, body.position, this.tmpVec);
+      }
+
+      // Grounded micro-step forgiveness so 2-6px seam misalignment never snags running
+      if (isGrounded && moveDir !== 0 && edgeSlipVx60 === 0) {
+        const feetY = body.position.y + hitHalf;
+        const reachX = (PLAYER_SIZE + BLOCK_SIZE) * 0.5 + 3;
+        for (let b = 0; b < this.blocks.length; b++) {
+          const tb = this.blocks[b];
+          if (tb.destroyed) continue;
+          const dx = tb.sprite.x - body.position.x;
+          if (Math.sign(dx) !== moveDir || Math.abs(dx) > reachX) continue;
+          const blockTop = tb.sprite.y - BLOCK_SIZE * 0.5;
+          const stepH = feetY - blockTop;
+          if (stepH > 0.5 && stepH <= 6) {
+            this.tmpVec.x = body.position.x;
+            this.tmpVec.y = body.position.y - 1.5;
+            this.matter.body.setPosition(body, this.tmpVec);
+            break;
+          }
+        }
+      }
+
+      // Subtle overhead corner-graze nudge so jumps clipping a platform corner slide past cleanly
+      if (!isGrounded && vy60 < -2.2) {
+        const halfSpan = hitHalf + BLOCK_SIZE * 0.5;
+        for (let b = 0; b < this.blocks.length; b++) {
+          const tb = this.blocks[b];
+          if (tb.destroyed) continue;
+          const dy = tb.sprite.y - body.position.y;
+          if (dy < -halfSpan - 4 || dy > -halfSpan + 14) continue;
+          const dx = body.position.x - tb.sprite.x;
+          const overlapX = halfSpan - Math.abs(dx);
+          if (overlapX > 0 && overlapX <= 10) {
+            this.tmpVec.x = body.position.x + Math.sign(dx || moveDir || 1) * 1.8;
+            this.tmpVec.y = body.position.y;
+            this.matter.body.setPosition(body, this.tmpVec);
+            break;
+          }
+        }
+      }
+
+      // Snappy jump with coyote time, pre-land buffer, variable release cut & Newton's 3rd Law block pushoff
+      const bufferedPress = input.upJust || (isGrounded && f.jumpBufferMs > 0 && input.up);
+      const jumpStep = computeJumpHoldStep(
+        f.jumpHoldMs,
+        dtMs,
+        isGrounded,
+        input.up,
+        bufferedPress,
+        vy60 < -0.5
+      );
+      f.jumpHoldMs = jumpStep.nextHoldMs;
+      if (jumpStep.triggerInitialJump) {
+        f.coyoteMs = 0;
+        f.groundedFrames = 0;
+        f.jumpBufferMs = 0;
+        f.jumpLeaveMs = 90;
+        f.airDragJitter = Phaser.Math.FloatBetween(-0.004, 0.01);
+        const weightJumpMod = 1 / Math.sqrt(weaponWeight);
+        const jumpVy = -16.0 * weightJumpMod * moveFactor * STEP_VEL_SCALE;
+        body.positionPrev.y = body.position.y - jumpVy;
+        body.velocity.y = jumpVy;
+        // Newton's 3rd Law: equal-and-opposite downward takeoff reaction onto dynamic supporting block
+        if (f.groundBlock && !f.groundBlock.destroyed && !f.groundBlock.body.isStatic) {
+          f.groundBlock.sprite.setAwake();
+          this.tmpVec.x = 0;
+          this.tmpVec.y = (0.022 * weaponWeight) / STEP_VEL_SCALE;
+          this.matter.body.applyForce(f.groundBlock.body, f.groundBlock.body.position, this.tmpVec);
+        }
+        f.groundBlock = undefined;
+        f.onSolidFloor = false;
+        this.spawnBurst(f.bodySprite.x, f.bodySprite.y + PLAYER_SIZE * 0.42, COLORS.WHITE, 4);
+        sound.jump();
+      } else if (jumpStep.cutEarly) {
+        const cutVy = body.velocity.y * 0.48;
+        body.positionPrev.y = body.position.y - cutVy;
+        body.velocity.y = cutVy;
+      }
+
+      // Bounded upright posture + realistic ledge-teeter lean
+      const maxTilt = f.knockbackMs > 0 ? 0.34 : edgeSlipVx60 !== 0 ? 0.28 : 0.14;
+      if (Math.abs(body.angle) > maxTilt) {
+        this.matter.body.setAngle(body, Math.sign(body.angle) * maxTilt);
+        this.matter.body.setAngularVelocity(body, body.angularVelocity * 0.3);
+      }
+      if (f.knockbackMs <= 0) {
+        const targetLean =
+          edgeTipAngle !== 0
+            ? edgeTipAngle
+            : isGrounded
+              ? moveDir * 0.06
+              : moveDir * 0.05;
+        const stiffness = isGrounded ? 0.16 * STEP_VEL_SCALE : 0.06 * STEP_VEL_SCALE;
+        const damping = isGrounded ? 0.72 : 0.86;
+        this.matter.body.setAngularVelocity(
+          body,
+          body.angularVelocity * damping + (targetLean - body.angle) * stiffness
+        );
+      }
+
+      // Dash consumes DASH_ENERGY_COST from the unified Energy Bar (free during Overdrive)
+      if (input.dashJust && f.dashCooldownMs <= 0) {
+        const canDash = f.overdriveMs > 0 || f.energy >= DASH_ENERGY_COST;
+        if (canDash) {
+          sound.dash();
+          f.dashCooldownMs = DASH_COOLDOWN_MS;
+          f.dashActiveMs = 220;
+          if (f.overdriveMs <= 0) {
+            f.energy = Math.max(0, f.energy - DASH_ENERGY_COST);
+            f.energyRegenDelayMs = ENERGY_REGEN_DELAY_MS;
+          }
+
+          let dx = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+          let dy = (input.down ? 1 : 0) - (input.up ? 1 : 0);
+          if (dx === 0 && dy === 0) dx = f.facing;
+          const len = Math.hypot(dx, dy) || 1;
+          const cageMod = f.cagedMs > 0 ? 0.68 : 1;
+          this.tmpVec.x = (dx / len) * 14.5 * cageMod * STEP_VEL_SCALE;
+          if (dy !== 0) {
+            this.tmpVec.y = (dy / len) * 11.5 * cageMod * STEP_VEL_SCALE;
+          } else {
+            // Horizontal dash in mid-air: preserve upward jump momentum cleanly or apply gentle float!
+            this.tmpVec.y = Math.min(body.velocity.y, -1.2 * STEP_VEL_SCALE);
+          }
+          this.matter.body.setVelocity(body, this.tmpVec);
+          f.squintMs = 150;
+          this.spawnBurst(
+            f.bodySprite.x,
+            f.bodySprite.y,
+            f.overdriveMs > 0 ? COLORS.ENERGY_YELLOW : COLORS.DASH_READY,
+            8
+          );
+        } else {
+          f.dashCooldownMs = 160;
+          f.lowEnergyFlashMs = 160;
+          sound.emptyClick();
+        }
+      }
+
+      f.aimState = updateKeyboardAimState(f.aimState, {
+        facing: f.facing,
+        moveDir,
+        upHeld: input.up,
+        downHeld: input.down,
+        bodyAngleRad: body.angle,
+        dtMs,
+      });
+      f.aimAngle = f.aimState.angle;
+
+      const autoFire = f.weaponId === 'smg' || f.weaponId === 'flamethrower';
+      if (
+        (autoFire ? input.shootHeld : input.shootJust || input.shootHeld) &&
+        f.fireCooldownMs <= 0
+      ) {
+        this.fireWeapon(f);
+      }
+    }
+  }
+
+  private syncFighterVisuals(f: Fighter, dtMs: number): void {
+    if (f.lowEnergyFlashMs > 0) f.lowEnergyFlashMs = Math.max(0, f.lowEnergyFlashMs - dtMs);
+
+    // Trailing HP damage ghost smoothing
+    if (f.hpGhost > f.hp) {
+      f.hpGhost = Math.max(f.hp, f.hpGhost - (36 * dtMs) / 1000);
+    } else if (f.hpGhost < f.hp) {
+      f.hpGhost = f.hp;
+    }
+
+    // Pooled flash decay
+    if (f.flashMs > 0) {
+      f.flashMs -= dtMs;
+      if (f.flashMs <= 0) {
+        f.flashSprite.setVisible(false);
+      } else {
+        f.flashSprite.setAlpha(f.flashMs / 85);
+      }
+    }
+
+    if (f.blinkMs > 0) {
+      f.blinkMs -= dtMs;
+    } else {
+      f.nextBlinkMs -= dtMs;
+      if (f.nextBlinkMs <= 0) {
+        f.blinkMs = 120;
+        f.nextBlinkMs = Phaser.Math.Between(2400, 4400);
+      }
+    }
+
+    const bx = f.bodySprite.x;
+    const by = f.bodySprite.y;
+    const rot = f.bodySprite.rotation;
+    const bAngle = f.bodySprite.angle;
+    f.shadowSprite.setPosition(bx + 5, by + 6).setAngle(bAngle);
+
+    // 360-degree upright weapon rotation aligned 1:1 with aimAngle
+    f.weaponSprite.setPosition(bx, by);
+    f.weaponSprite.setFlipX(false);
+    f.weaponSprite.setFlipY(Math.cos(f.aimAngle) < 0);
+    f.weaponSprite.setRotation(f.aimAngle);
+
+    // Cached texture eyes (no per-frame vector redraw)
+    const nextEye: Fighter['eyeState'] =
+      f.dead || f.hp <= 0 ? 'ko' : f.squintMs > 0 || f.blinkMs > 0 ? 'squint' : 'normal';
+    if (nextEye !== f.eyeState) {
+      f.eyeState = nextEye;
+      f.eyesSprite.setTexture(`eyes_${nextEye}`);
+    }
+    const lookX = f.facing * 4;
+    const localY = -12;
+    const cosR = Math.cos(rot);
+    const sinR = Math.sin(rot);
+    f.eyesSprite.setPosition(
+      bx + lookX * cosR - localY * sinR,
+      by + lookX * sinR + localY * cosR
+    );
+    f.eyesSprite.setRotation(rot);
+
+    // Cached status aura sprite
+    const nextAura: Fighter['auraState'] =
+      f.shieldMs > 0 ? 'shield' : f.overdriveMs > 0 ? 'energy' : 'none';
+    if (nextAura !== f.auraState) {
+      f.auraState = nextAura;
+      if (nextAura === 'none') {
+        f.auraSprite.setVisible(false);
+      } else {
+        f.auraSprite.setTexture(nextAura === 'shield' ? 'aura_shield' : 'aura_energy');
+        f.auraSprite.setVisible(true);
+      }
+    }
+    if (nextAura !== 'none') {
+      f.auraSprite.setPosition(bx, by).setRotation(rot);
+    }
+
+    if (f.cagedMs > 0) {
+      f.cageOverlay.setVisible(true).setPosition(bx, by).setAngle(bAngle);
+    } else if (f.cageOverlay.visible) {
+      f.cageOverlay.setVisible(false);
+    }
+  }
+
+  private fireWeapon(f: Fighter): void {
+    const spec = WEAPON_SPECS[f.weaponId];
+    const hasEnergy = f.overdriveMs > 0 || f.energy >= spec.energyCost;
+    if (!hasEnergy) {
+      f.fireCooldownMs = Math.min(spec.cooldownMs, 180);
+      f.lowEnergyFlashMs = 160;
+      sound.emptyClick();
+      return;
+    }
+
+    if (f.overdriveMs <= 0) {
+      f.energy = Math.max(0, f.energy - spec.energyCost);
+      f.energyRegenDelayMs = ENERGY_REGEN_DELAY_MS;
+    }
+
+    f.fireCooldownMs = spec.cooldownMs;
+    f.squintMs = 130;
+
+    const body = f.body;
+    const dirX = Math.cos(f.aimAngle);
+    const dirY = Math.sin(f.aimAngle);
+    const muzzleX = f.bodySprite.x + dirX * 26;
+    const muzzleY = f.bodySprite.y + dirY * 26;
+    const beamStartX = f.bodySprite.x + dirX * 10;
+    const beamStartY = f.bodySprite.y + dirY * 10;
+    const lobLift = Math.abs(dirY) < 0.35 ? -2.4 * STEP_VEL_SCALE : 0;
+
+    if (spec.recoil > 0) {
+      const kick = spec.recoil * 70;
+      if (kick > 2.2) {
+        f.knockbackMs = Math.max(f.knockbackMs, 140);
+      }
+      const vx60 = body.velocity.x / STEP_VEL_SCALE;
+      const vy60 = body.velocity.y / STEP_VEL_SCALE;
+      this.tmpVec.x = Math.max(-16, Math.min(16, vx60 - dirX * kick)) * STEP_VEL_SCALE;
+      this.tmpVec.y =
+        Math.max(-12.5, Math.min(16, vy60 - dirY * kick - (Math.abs(dirY) < 0.2 ? 0.35 : 0))) *
+        STEP_VEL_SCALE;
+      this.matter.body.setVelocity(body, this.tmpVec);
+    }
+
+    switch (f.weaponId) {
+      case 'handgun':
+        sound.shotLight();
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 11);
+        this.spawnProjectile(
+          f,
+          'handgun',
+          muzzleX,
+          muzzleY,
+          dirX * 14.5 * STEP_VEL_SCALE,
+          dirY * 14.5 * STEP_VEL_SCALE,
+          {
+            tex: 'proj_handgun',
+            w: 18,
+            h: 12,
+            bodyW: 12,
+            bodyH: 8,
+            restitution: 0.1,
+            ignoreGravity: true,
+          }
+        );
+        break;
+
+      case 'sniper':
+        sound.shotHeavy();
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 15);
+        this.spawnProjectile(
+          f,
+          'sniper',
+          muzzleX,
+          muzzleY,
+          dirX * 26 * STEP_VEL_SCALE,
+          dirY * 26 * STEP_VEL_SCALE,
+          {
+            tex: 'proj_sniper',
+            w: 28,
+            h: 8,
+            bodyW: 24,
+            bodyH: 6,
+            restitution: 0.05,
+            ignoreGravity: true,
+          }
+        );
+        break;
+
+      case 'smg':
+        sound.shotLight();
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 8);
+        this.spawnProjectile(
+          f,
+          'smg',
+          muzzleX,
+          muzzleY,
+          (dirX * 18.5 + (Math.random() - 0.5) * 1.2) * STEP_VEL_SCALE,
+          (dirY * 18.5 + (Math.random() - 0.5) * 1.2) * STEP_VEL_SCALE,
+          {
+            tex: 'proj_smg',
+            w: 13,
+            h: 8,
+            bodyW: 10,
+            bodyH: 6,
+            restitution: 0.05,
+            ignoreGravity: true,
+          }
+        );
+        break;
+
+      case 'cage':
+        sound.shotHeavy();
+        this.spawnProjectile(
+          f,
+          'cage',
+          muzzleX,
+          muzzleY,
+          dirX * 12 * STEP_VEL_SCALE,
+          dirY * 12 * STEP_VEL_SCALE + lobLift,
+          {
+            tex: 'proj_cage',
+            w: 48,
+            h: 48,
+            bodyW: 44,
+            bodyH: 44,
+            restitution: 0.35,
+            angularVel: f.facing * 0.15 * STEP_VEL_SCALE,
+          }
+        );
+        break;
+
+      case 'boulder':
+        sound.shotHeavy();
+        this.spawnProjectile(
+          f,
+          'boulder',
+          muzzleX,
+          muzzleY,
+          dirX * 11.2 * STEP_VEL_SCALE,
+          dirY * 11.2 * STEP_VEL_SCALE + lobLift,
+          {
+            tex: 'proj_boulder',
+            w: 40,
+            h: 40,
+            isCircle: true,
+            density: 0.0085,
+            restitution: 0.38,
+            friction: 0.25,
+            ttlMs: 6000,
+          }
+        );
+        break;
+
+      case 'plasma':
+        sound.bounce();
+        this.spawnProjectile(
+          f,
+          'plasma',
+          muzzleX,
+          muzzleY,
+          dirX * 12.2 * STEP_VEL_SCALE,
+          dirY * 12.2 * STEP_VEL_SCALE,
+          {
+            tex: 'proj_plasma',
+            w: 28,
+            h: 28,
+            isCircle: true,
+            restitution: 0.92,
+            friction: 0,
+            frictionAir: 0.001,
+            ignoreGravity: true,
+            ttlMs: 4500,
+          }
+        );
+        break;
+
+      case 'jet':
+        sound.dash();
+        f.jetActiveMs = 340;
+        this.matter.body.setVelocity(body, {
+          x: dirX * 16.5 * STEP_VEL_SCALE,
+          y: (dirY * 15.5 - 3.0) * STEP_VEL_SCALE,
+        });
+        this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.SHIELD_CYAN, 10);
+        break;
+
+      case 'flamethrower': {
+        sound.playNoise(0.06, 0.035, 300);
+        const slot = this.flamePool[this.flameCursor];
+        this.flameCursor = (this.flameCursor + 1) % FLAME_POOL_SIZE;
+        const speed = 390;
+        const spread = (Math.random() - 0.5) * 80;
+        slot.active = true;
+        slot.ownerId = f.id;
+        slot.vx = dirX * speed + (Math.abs(dirY) > 0.5 ? spread : 0);
+        slot.vy = dirY * speed + (Math.abs(dirX) > 0.5 ? spread : 0);
+        slot.lifeMs = 390;
+        slot.maxLifeMs = 390;
+        slot.hitMask = 0;
+        slot.sprite
+          .setPosition(muzzleX, muzzleY)
+          .setTint(Math.random() < 0.35 ? 0xffffff : Math.random() < 0.65 ? 0xffaa22 : 0xff4518)
+          .setAlpha(1)
+          .setActive(true)
+          .setVisible(true);
+        break;
+      }
+
+      case 'piano':
+        sound.piano();
+        this.spawnProjectile(
+          f,
+          'piano',
+          muzzleX + dirX * 18,
+          muzzleY,
+          dirX * 10.5 * STEP_VEL_SCALE,
+          dirY * 10.5 * STEP_VEL_SCALE + lobLift - 1.0 * STEP_VEL_SCALE,
+          {
+            tex: 'prop_piano',
+            w: 96,
+            h: 76,
+            bodyW: 80,
+            bodyH: 56,
+            density: 0.014,
+            restitution: 0.15,
+            angularVel: f.facing * 0.08 * STEP_VEL_SCALE,
+            ttlMs: 5500,
+          }
+        );
+        break;
+
+      case 'rocket':
+        sound.shotHeavy();
+        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffaa22, 15);
+        this.spawnProjectile(
+          f,
+          'rocket',
+          muzzleX,
+          muzzleY,
+          dirX * 12.5 * STEP_VEL_SCALE,
+          dirY * 12.5 * STEP_VEL_SCALE,
+          {
+            tex: 'proj_rocket',
+            w: 32,
+            h: 13,
+            bodyW: 28,
+            bodyH: 10,
+            restitution: 0,
+            ignoreGravity: true,
+            ttlMs: 4000,
+          }
+        );
+        break;
+
+      case 'laser':
+        sound.laser();
+        this.fireBeamWeapon(f, beamStartX, beamStartY, dirX, dirY, spec.damage, spec.knockback, true);
+        break;
+
+      case 'staff':
+        sound.laser();
+        this.fireBeamWeapon(f, beamStartX, beamStartY, dirX, dirY, spec.damage, spec.knockback, false);
+        break;
+    }
+  }
+
+  private rayDistanceToBox(
+    ox: number,
+    oy: number,
+    dx: number,
+    dy: number,
+    cx: number,
+    cy: number,
+    halfSize: number
+  ): number {
+    const minX = cx - halfSize;
+    const maxX = cx + halfSize;
+    const minY = cy - halfSize;
+    const maxY = cy + halfSize;
+
+    const invDx = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
+    const invDy = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
+
+    const t1 = (minX - ox) * invDx;
+    const t2 = (maxX - ox) * invDx;
+    const t3 = (minY - oy) * invDy;
+    const t4 = (maxY - oy) * invDy;
+
+    const tMin = Math.max(Math.min(t1, t2), Math.min(t3, t4));
+    const tMax = Math.min(Math.max(t1, t2), Math.max(t3, t4));
+    if (tMax < 0 || tMin > tMax) return Infinity;
+    return tMin >= 0 ? tMin : tMax;
+  }
+
+  private fireBeamWeapon(
+    shooter: Fighter,
+    startX: number,
+    startY: number,
+    dirX: number,
+    dirY: number,
+    damage: number,
+    knockback: number,
+    isLaser: boolean
+  ): void {
+    this.triggerMuzzleFlash(shooter, startX, startY, COLORS.SHIELD_CYAN, 18);
+
+    const maxDist = 1500;
+    let hitStopDist = maxDist;
+
+    // Clamp to screen/ground bounds analytically
+    if (dirX > 1e-4) hitStopDist = Math.min(hitStopDist, (GAME_WIDTH - startX) / dirX);
+    else if (dirX < -1e-4) hitStopDist = Math.min(hitStopDist, -startX / dirX);
+    if (dirY > 1e-4) {
+      hitStopDist = Math.min(hitStopDist, (GAME_HEIGHT - GROUND_HEIGHT - startY) / dirY);
+    } else if (dirY < -1e-4) {
+      hitStopDist = Math.min(hitStopDist, (-150 - startY) / dirY);
+    }
+
+    // O(N) analytical ray-box intersection against blocks (find closest stone stopper first)
+    const blockDamage = isLaser ? 55 : 42;
+    let stoneStopDist = hitStopDist;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
+      if (tb.destroyed || tb.material !== 'stone') continue;
+      const t = this.rayDistanceToBox(
+        startX,
+        startY,
+        dirX,
+        dirY,
+        tb.sprite.x,
+        tb.sprite.y,
+        BLOCK_SIZE * 0.49
+      );
+      if (t < stoneStopDist) {
+        stoneStopDist = t;
+      }
+    }
+    hitStopDist = stoneStopDist;
+
+    // Damage all blocks along beam up to hitStopDist
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const tb = this.blocks[i];
+      if (tb.destroyed) continue;
+      const t = this.rayDistanceToBox(
+        startX,
+        startY,
+        dirX,
+        dirY,
+        tb.sprite.x,
+        tb.sprite.y,
+        BLOCK_SIZE * 0.49
+      );
+      if (t <= hitStopDist + 4) {
+        this.damageBlock(tb, blockDamage, dirX * 0.035, dirY * 0.035);
+      }
+    }
+
+    const target = shooter.id === 1 ? this.p2 : this.p1;
+    if (!target.dead) {
+      const tTarget = this.rayDistanceToBox(
+        startX,
+        startY,
+        dirX,
+        dirY,
+        target.bodySprite.x,
+        target.bodySprite.y,
+        PLAYER_SIZE * 0.48
+      );
+      if (tTarget <= hitStopDist) {
+        this.applyHitToFighter(target, damage, dirX * knockback, (dirY - 0.22) * knockback);
+        this.spawnBurst(
+          startX + dirX * tTarget,
+          startY + dirY * tTarget,
+          COLORS.SHIELD_CYAN,
+          12
+        );
+      }
+    }
+
+    const endX = startX + dirX * hitStopDist;
+    const endY = startY + dirY * hitStopDist;
+
+    this.beamGfx.clear();
+    this.beamGfx.lineStyle(18, COLORS.SHIELD_CYAN, 0.95);
+    this.beamGfx.beginPath();
+    this.beamGfx.moveTo(startX, startY);
+    this.beamGfx.lineTo(endX, endY);
+    this.beamGfx.strokePath();
+    this.beamGfx.lineStyle(7, COLORS.WHITE, 1);
+    this.beamGfx.beginPath();
+    this.beamGfx.moveTo(startX, startY);
+    this.beamGfx.lineTo(endX, endY);
+    this.beamGfx.strokePath();
+    this.beamGfx.setAlpha(1).setVisible(true);
+    this.beamAlpha = 1;
+  }
+
+  private updateBeam(dtMs: number): void {
+    if (this.beamAlpha <= 0) return;
+    this.beamAlpha = Math.max(0, this.beamAlpha - dtMs / 160);
+    if (this.beamAlpha <= 0) {
+      this.beamGfx.setVisible(false);
+    } else {
+      this.beamGfx.setAlpha(this.beamAlpha);
+    }
+  }
+
+  private spawnProjectile(
+    owner: Fighter,
+    kind: Projectile['kind'],
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    opts: {
+      tex: string;
+      w: number;
+      h: number;
+      bodyW?: number;
+      bodyH?: number;
+      isCircle?: boolean;
+      density?: number;
+      restitution?: number;
+      friction?: number;
+      frictionAir?: number;
+      ignoreGravity?: boolean;
+      angularVel?: number;
+      ttlMs?: number;
+    }
+  ): void {
+    const spec = WEAPON_SPECS[owner.weaponId];
+    const enemyCat = owner.id === 1 ? this.catP2 : this.catP1;
+    const ownerCat = owner.id === 1 ? this.catP1 : this.catP2;
+
+    const texImg = this.textures.get(opts.tex).getSourceImage() as HTMLImageElement | HTMLCanvasElement;
+    const scaleX = opts.w / texImg.width;
+    const circleRadius = opts.isCircle
+      ? ((kind === 'plasma' ? opts.w * 0.44 : opts.w * 0.46) / scaleX)
+      : undefined;
+    const shapeOpt = circleRadius
+      ? ({ type: 'circle', radius: circleRadius } as const)
+      : opts.bodyW && opts.bodyH
+        ? ({ type: 'rectangle', width: opts.bodyW, height: opts.bodyH } as const)
+        : undefined;
+
+    const randAirDrag = (opts.frictionAir ?? 0.002) * Phaser.Math.FloatBetween(0.85, 1.3);
+    const sprite = this.matter.add.image(x, y, opts.tex, undefined, {
+      shape: shapeOpt,
+      density: opts.density ?? 0.003,
+      restitution: opts.restitution ?? 0.1,
+      friction: opts.friction ?? 0.1,
+      frictionAir: randAirDrag,
+      ignoreGravity: opts.ignoreGravity ?? false,
+      sleepThreshold: Infinity,
+      label: `proj_${kind}`,
+    });
+    sprite.setDisplaySize(opts.w, opts.h);
+    sprite.setDepth(20);
+    sprite.setRotation(Math.atan2(vy, vx));
+    sprite.setVelocity(vx, vy);
+    if (opts.angularVel) {
+      sprite.setAngularVelocity(
+        opts.angularVel + Phaser.Math.FloatBetween(-0.02, 0.02) * STEP_VEL_SCALE
+      );
+    }
+
+    sprite.setCollisionCategory(this.catProj);
+    const canHitOwnerAfterArm =
+      kind === 'plasma' || kind === 'boulder' || kind === 'piano';
+    const collidesWithProjs =
+      kind === 'boulder' ||
+      kind === 'piano' ||
+      kind === 'cage' ||
+      kind === 'plasma' ||
+      kind === 'rocket';
+    const maskCats = canHitOwnerAfterArm
+      ? [this.catTerrain, enemyCat, ownerCat]
+      : [this.catTerrain, enemyCat];
+    if (collidesWithProjs) maskCats.push(this.catProj);
+    sprite.setCollidesWith(maskCats);
+
+    const proj: Projectile = {
+      sprite,
+      ownerId: owner.id,
+      kind,
+      damage: spec.damage,
+      knockback: spec.knockback,
+      prevX: x,
+      prevY: y,
+      ttlMs: opts.ttlMs ?? 3000,
+      armDelayMs: canHitOwnerAfterArm ? 220 : 0,
+      destroyed: false,
+    };
+    this.projectiles.push(proj);
+    const body = sprite.body as MatterJS.BodyType;
+    this.bodyToProj.set(body.id, proj);
+  }
+
+  private triggerMuzzleFlash(
+    f: Fighter,
+    x: number,
+    y: number,
+    color: number,
+    radius: number
+  ): void {
+    f.flashMs = 85;
+    f.flashSprite
+      .setPosition(x, y)
+      .setDisplaySize(radius * 2, radius * 2)
+      .setTint(color)
+      .setAlpha(1)
+      .setVisible(true);
+  }
+
+  private spawnBurst(x: number, y: number, color: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const slot = this.particlePool[this.particleCursor];
+      this.particleCursor = (this.particleCursor + 1) % PARTICLE_POOL_SIZE;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 70 + Math.random() * 190;
+      const life = 260 + Math.random() * 170;
+      slot.active = true;
+      slot.vx = Math.cos(ang) * spd;
+      slot.vy = Math.sin(ang) * spd - 40;
+      slot.lifeMs = life;
+      slot.maxLifeMs = life;
+      slot.sprite
+        .setPosition(x, y)
+        .setTint(color)
+        .setAlpha(1)
+        .setActive(true)
+        .setVisible(true);
+    }
+  }
+
+  private updateProjectiles(dtMs: number): void {
+    const halfPlayer = PLAYER_SIZE * 0.47;
+    const halfBlock = BLOCK_SIZE * 0.48;
+
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const p = this.projectiles[i];
+      if (p.destroyed) {
+        const last = this.projectiles.length - 1;
+        if (i !== last) this.projectiles[i] = this.projectiles[last];
+        this.projectiles.pop();
+        continue;
+      }
+      if (p.armDelayMs > 0) p.armDelayMs -= dtMs;
+      p.ttlMs -= dtMs;
+
+      // Gentle wind nudge on airborne physical projectiles
+      if (
+        !p.destroyed &&
+        (p.kind === 'boulder' || p.kind === 'cage' || p.kind === 'piano' || p.kind === 'plasma')
+      ) {
+        const projBody = p.sprite.body as MatterJS.BodyType;
+        const windScale = p.kind === 'piano' ? 0.0005 : p.kind === 'boulder' ? 0.0007 : 0.0012;
+        this.matter.body.applyForce(projBody, projBody.position, {
+          x: this.windState.currentVx * windScale,
+          y: 0,
+        });
+      }
+
+      // Swept anti-tunneling check for fast linear projectiles
+      const cx = p.sprite.x;
+      const cy = p.sprite.y;
+      if (
+        (p.kind === 'sniper' || p.kind === 'smg' || p.kind === 'handgun' || p.kind === 'rocket') &&
+        Math.hypot(cx - p.prevX, cy - p.prevY) > 8
+      ) {
+        const projBody = p.sprite.body as MatterJS.BodyType;
+        const enemy = p.ownerId === 1 ? this.p2 : this.p1;
+        let earliestT = 2;
+        let earliestBody: MatterJS.BodyType | null = null;
+
+        if (!enemy.dead) {
+          const tF = segmentIntersectsAABB(
+            p.prevX,
+            p.prevY,
+            cx,
+            cy,
+            enemy.bodySprite.x,
+            enemy.bodySprite.y,
+            halfPlayer,
+            halfPlayer
+          );
+          if (tF !== null && tF < earliestT) {
+            earliestT = tF;
+            earliestBody = enemy.bodySprite.body as MatterJS.BodyType;
+          }
+        }
+
+        for (let b = 0; b < this.blocks.length; b++) {
+          const tb = this.blocks[b];
+          if (tb.destroyed) continue;
+          const tB = segmentIntersectsAABB(
+            p.prevX,
+            p.prevY,
+            cx,
+            cy,
+            tb.sprite.x,
+            tb.sprite.y,
+            halfBlock,
+            halfBlock
+          );
+          if (tB !== null && tB < earliestT) {
+            earliestT = tB;
+            earliestBody = tb.sprite.body as MatterJS.BodyType;
+          }
+        }
+
+        if (earliestBody) {
+          this.checkProjectileCollision(projBody, earliestBody);
+        } else if (
+          cx <= 0 ||
+          cx >= GAME_WIDTH ||
+          cy >= GAME_HEIGHT - GROUND_HEIGHT ||
+          cy <= -150
+        ) {
+          if (p.kind === 'rocket') {
+            this.detonateRocket(p);
+          } else {
+            this.spawnBurst(
+              Math.max(4, Math.min(GAME_WIDTH - 4, cx)),
+              Math.min(GAME_HEIGHT - GROUND_HEIGHT - 2, cy),
+              p.kind === 'smg' ? COLORS.SHIELD_CYAN : 0xffe442,
+              4
+            );
+            this.destroyProjectile(p);
+          }
+        }
+      }
+
+      if (!p.destroyed) {
+        p.prevX = p.sprite.x;
+        p.prevY = p.sprite.y;
+      }
+
+      if (p.destroyed || p.ttlMs <= 0 || p.sprite.y > GAME_HEIGHT + 120) {
+        if (!p.destroyed) this.destroyProjectile(p);
+        const last = this.projectiles.length - 1;
+        if (i !== last) this.projectiles[i] = this.projectiles[last];
+        this.projectiles.pop();
+      }
+    }
+  }
+
+  private updateFlames(dtMs: number, dtSec: number): void {
+    const enemyOf = (id: 1 | 2) => (id === 1 ? this.p2 : this.p1);
+    const halfBlock = BLOCK_SIZE * 0.48;
+    const halfPlayer = PLAYER_SIZE * 0.49;
+    const flameDmg = WEAPON_SPECS.flamethrower.damage;
+    const flameKb = WEAPON_SPECS.flamethrower.knockback;
+
+    for (let i = 0; i < FLAME_POOL_SIZE; i++) {
+      const fl = this.flamePool[i];
+      if (!fl.active) continue;
+
+      fl.lifeMs -= dtMs;
+      if (fl.lifeMs <= 0) {
+        fl.active = false;
+        fl.sprite.setActive(false).setVisible(false);
+        continue;
+      }
+
+      const nx = fl.sprite.x + (fl.vx + this.windState.currentVx * 60) * dtSec;
+      const ny = fl.sprite.y + fl.vy * dtSec;
+      if (ny >= GAME_HEIGHT - GROUND_HEIGHT || nx < 0 || nx > GAME_WIDTH) {
+        fl.active = false;
+        fl.sprite.setActive(false).setVisible(false);
+        continue;
+      }
+      fl.sprite.setPosition(nx, ny).setAlpha(fl.lifeMs / fl.maxLifeMs);
+
+      const target = enemyOf(fl.ownerId);
+      const bit = target.id;
+      if (
+        !target.dead &&
+        (fl.hitMask & bit) === 0 &&
+        Math.abs(nx - target.bodySprite.x) < halfPlayer &&
+        Math.abs(ny - target.bodySprite.y) < halfPlayer
+      ) {
+        fl.hitMask |= bit;
+        target.burnMs = BURN_DURATION_MS;
+        this.applyHitToFighter(target, flameDmg, Math.sign(fl.vx) * flameKb, -0.004);
+      }
+
+      for (let b = 0; b < this.blocks.length; b++) {
+        const tb = this.blocks[b];
+        if (tb.destroyed) continue;
+        if (
+          Math.abs(nx - tb.sprite.x) < halfBlock &&
+          Math.abs(ny - tb.sprite.y) < halfBlock
+        ) {
+          this.damageBlock(tb, 2.5);
+          fl.active = false;
+          fl.sprite.setActive(false).setVisible(false);
+          break;
+        }
+      }
+    }
+  }
+
+  private updatePickups(dtMs: number): void {
+    this.pickupSpawnMs -= dtMs;
+    if (this.pickupSpawnMs <= 0 && this.pickups.length < 2) {
+      this.pickupSpawnMs = Phaser.Math.Between(6500, 9000);
+      const types: PickupType[] = ['shield', 'energy', 'medkit'];
+      const type = types[Math.floor(Math.random() * types.length)];
+      const tex =
+        type === 'shield'
+          ? 'pickup_shield'
+          : type === 'energy'
+            ? 'pickup_energy'
+            : 'pickup_medkit';
+      const intactBlocks = this.blocks.filter((b) => !b.destroyed);
+      let x = GAME_WIDTH / 2 + Phaser.Math.Between(-150, 150);
+      if (intactBlocks.length > 0 && Math.random() < 0.8) {
+        const chosen = intactBlocks[Math.floor(Math.random() * intactBlocks.length)];
+        x = Math.max(64, Math.min(GAME_WIDTH - 64, chosen.sprite.x + Phaser.Math.Between(-18, 18)));
+      }
+      const pickupShape =
+        type === 'medkit'
+          ? ({ type: 'rectangle', width: 34, height: 34 } as const)
+          : ({ type: 'rectangle', width: 34, height: 24 } as const);
+      const sprite = this.matter.add.image(x, -30, tex, undefined, {
+        shape: pickupShape,
+        chamfer: { radius: type === 'medkit' ? 2 : 8 },
+        restitution: 0.35,
+        friction: 0.4,
+        density: 0.002,
+        sleepThreshold: 45,
+        label: `pickup_${type}`,
+      });
+      sprite.setScale(0.62);
+      sprite.setDepth(19);
+      sprite.setCollisionCategory(this.catPickup);
+      sprite.setCollidesWith([this.catTerrain, this.catP1, this.catP2]);
+
+      const entity: PickupEntity = {
+        sprite,
+        type,
+        ttlMs: 16000,
+        destroyed: false,
+      };
+      this.pickups.push(entity);
+      this.bodyToPickup.set((sprite.body as MatterJS.BodyType).id, entity);
+    }
+
+    for (let i = this.pickups.length - 1; i >= 0; i--) {
+      const pk = this.pickups[i];
+      if (pk.destroyed) {
+        const last = this.pickups.length - 1;
+        if (i !== last) this.pickups[i] = this.pickups[last];
+        this.pickups.pop();
+        continue;
+      }
+      // Keep pickup capsules gently upright so S/E/medkit icons remain crisp & readable
+      const pBody = pk.sprite.body as MatterJS.BodyType;
+      if (Math.abs(pBody.angle) > 0.02 || Math.abs(pBody.angularVelocity) > 0.01) {
+        this.matter.body.setAngularVelocity(
+          pBody,
+          pBody.angularVelocity * 0.84 - pBody.angle * 0.075
+        );
+      }
+      pk.ttlMs -= dtMs;
+      if (pk.ttlMs <= 0 || pk.sprite.y > GAME_HEIGHT + 80) {
+        pk.destroyed = true;
+        this.bodyToPickup.delete(pBody.id);
+        pk.sprite.destroy();
+        const last = this.pickups.length - 1;
+        if (i !== last) this.pickups[i] = this.pickups[last];
+        this.pickups.pop();
+      }
+    }
+  }
+
+  private updateParticles(dtSec: number): void {
+    const dtMs = dtSec * 1000;
+    for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
+      const pt = this.particlePool[i];
+      if (!pt.active) continue;
+      pt.lifeMs -= dtMs;
+      if (pt.lifeMs <= 0) {
+        pt.active = false;
+        pt.sprite.setActive(false).setVisible(false);
+        continue;
+      }
+      pt.vy += 420 * dtSec;
+      pt.sprite.x += pt.vx * dtSec;
+      pt.sprite.y += pt.vy * dtSec;
+      pt.sprite.setAlpha(pt.lifeMs / pt.maxLifeMs);
+    }
+  }
+
+  private updateWeather(dtSec: number): void {
+    if (!this.blueprint.hasSnowWeather) return;
+    this.weatherGfx.clear();
+    this.weatherGfx.fillStyle(COLORS.WHITE, 0.85);
+    const windShift = this.windState.currentVx * 95;
+    for (let i = 0; i < SNOW_COUNT; i++) {
+      let x = this.snowX[i] + (this.snowVx[i] + windShift) * dtSec;
+      let y = this.snowY[i] + this.snowVy[i] * dtSec;
+      if (x < -120) x += GAME_WIDTH + 240;
+      else if (x > GAME_WIDTH + 120) x -= GAME_WIDTH + 240;
+      if (y > GAME_HEIGHT + 80) {
+        y = -80;
+        x = Math.random() * GAME_WIDTH;
+      }
+      this.snowX[i] = x;
+      this.snowY[i] = y;
+      this.weatherGfx.fillRect(x, y, 4, 4);
+    }
+  }
+
+  private drawAimIndicator(): void {
+    this.aimGfx.clear();
+    if (this.roundEnded) return;
+    this.drawFighterReticle(this.p1, COLORS.P1_LIGHT);
+    this.drawFighterReticle(this.p2, COLORS.P2_LIGHT);
+  }
+
+  private drawFighterReticle(f: Fighter, accentColor: number): void {
+    if (f.dead) return;
+    const ang = f.aimAngle;
+    const cos = Math.cos(ang);
+    const sin = Math.sin(ang);
+
+    // Subtle 2-pip sight line + outlined direction chevron for clear pure-keyboard aiming
+    for (const dist of [42, 54]) {
+      const dx = f.bodySprite.x + cos * dist;
+      const dy = f.bodySprite.y + sin * dist;
+      this.aimGfx.fillStyle(COLORS.BLACK, 0.85);
+      this.aimGfx.fillRect(dx - 3, dy - 3, 6, 6);
+      this.aimGfx.fillStyle(accentColor, 0.95);
+      this.aimGfx.fillRect(dx - 2, dy - 2, 4, 4);
+    }
+
+    const px = f.bodySprite.x + cos * 68;
+    const py = f.bodySprite.y + sin * 68;
+    const tipX = px + cos * 9;
+    const tipY = py + sin * 9;
+    const perpX = -sin * 6;
+    const perpY = cos * 6;
+
+    this.aimGfx.fillStyle(COLORS.BLACK, 1);
+    this.aimGfx.fillTriangle(
+      tipX + cos * 2.5,
+      tipY + sin * 2.5,
+      px - cos * 3 + perpX * 1.4,
+      py - sin * 3 + perpY * 1.4,
+      px - cos * 3 - perpX * 1.4,
+      py - sin * 3 - perpY * 1.4
+    );
+    this.aimGfx.fillStyle(accentColor, 1);
+    this.aimGfx.fillTriangle(tipX, tipY, px + perpX, py + perpY, px - perpX, py - perpY);
+  }
+
+  private drawHudIfDirty(): void {
+    const barW = Math.round(GAME_WIDTH * 0.255);
+    const p1HpW = this.p1.dead ? 0 : Math.round((barW * Math.max(0, this.p1.hp)) / PLAYER_MAX_HP);
+    const p2HpW = this.p2.dead ? 0 : Math.round((barW * Math.max(0, this.p2.hp)) / PLAYER_MAX_HP);
+    const p1GhostW = this.p1.dead
+      ? 0
+      : Math.round((barW * Math.max(0, this.p1.hpGhost)) / PLAYER_MAX_HP);
+    const p2GhostW = this.p2.dead
+      ? 0
+      : Math.round((barW * Math.max(0, this.p2.hpGhost)) / PLAYER_MAX_HP);
+    const e1 = getEnergyBarState(
+      this.p1.energy,
+      MAX_ENERGY,
+      DASH_ENERGY_COST,
+      this.p1.overdriveMs,
+      OVERDRIVE_DURATION_MS
+    );
+    const e2 = getEnergyBarState(
+      this.p2.energy,
+      MAX_ENERGY,
+      DASH_ENERGY_COST,
+      this.p2.overdriveMs,
+      OVERDRIVE_DURATION_MS
+    );
+    const p1EnergyW = Math.round(barW * e1.ratio);
+    const p2EnergyW = Math.round(barW * e2.ratio);
+    const p1Flash = this.p1.lowEnergyFlashMs > 0 ? 1 : 0;
+    const p2Flash = this.p2.lowEnergyFlashMs > 0 ? 1 : 0;
+    const key = `${p1HpW}:${p1GhostW}:${p2HpW}:${p2GhostW}:${p1EnergyW}:${e1.color}:${p1Flash}:${p2EnergyW}:${e2.color}:${p2Flash}`;
+    if (key === this.lastHudKey) return;
+    this.lastHudKey = key;
+
+    this.hudGfx.clear();
+    const hpH = 26;
+    const energyH = 14;
+    const framePad = 6;
+    const margin = 16;
+
+    this.drawFighterHudStack(this.p1, margin, margin, barW, hpH, energyH, framePad, false);
+    this.drawFighterHudStack(
+      this.p2,
+      GAME_WIDTH - margin - barW - framePad * 2,
+      margin,
+      barW,
+      hpH,
+      energyH,
+      framePad,
+      true
+    );
+  }
+
+  private drawFighterHudStack(
+    f: Fighter,
+    x: number,
+    y: number,
+    barW: number,
+    hpH: number,
+    energyH: number,
+    pad: number,
+    rightAlign: boolean
+  ): void {
+    const totalW = barW + pad * 2;
+    const totalH = hpH + energyH + pad * 3;
+
+    this.hudGfx.fillStyle(f.lowEnergyFlashMs > 0 ? 0xff4242 : COLORS.BLACK, 1);
+    this.hudGfx.fillRect(x, y, totalW, totalH);
+    if (f.lowEnergyFlashMs > 0) {
+      this.hudGfx.fillStyle(COLORS.BLACK, 1);
+      this.hudGfx.fillRect(x + 2, y + 2, totalW - 4, totalH - 4);
+    }
+
+    const hpRatio = f.dead ? 0 : Math.max(0, f.hp / PLAYER_MAX_HP);
+    const ghostRatio = f.dead ? 0 : Math.max(hpRatio, Math.min(1, f.hpGhost / PLAYER_MAX_HP));
+    const hpColor = getHealthBarColor(hpRatio);
+    this.hudGfx.fillStyle(0x161616, 1);
+    this.hudGfx.fillRect(x + pad, y + pad, barW, hpH);
+
+    const ghostW = Math.round(barW * ghostRatio);
+    if (ghostW > 0) {
+      this.hudGfx.fillStyle(0xffffff, 0.55);
+      const ghostX = rightAlign ? x + pad + (barW - ghostW) : x + pad;
+      this.hudGfx.fillRect(ghostX, y + pad, ghostW, hpH);
+    }
+
+    const fillW = Math.round(barW * hpRatio);
+    if (fillW > 0) {
+      this.hudGfx.fillStyle(hpColor, 1);
+      const drawX = rightAlign ? x + pad + (barW - fillW) : x + pad;
+      this.hudGfx.fillRect(drawX, y + pad, fillW, hpH);
+    }
+
+    const energyState = getEnergyBarState(
+      f.energy,
+      MAX_ENERGY,
+      DASH_ENERGY_COST,
+      f.overdriveMs,
+      OVERDRIVE_DURATION_MS
+    );
+    const energyY = y + pad * 2 + hpH;
+    this.hudGfx.fillStyle(0x111926, 1);
+    this.hudGfx.fillRect(x + pad, energyY, barW, energyH);
+    const energyW = Math.round(barW * energyState.ratio);
+    if (energyW > 0) {
+      this.hudGfx.fillStyle(energyState.color, 1);
+      const drawX = rightAlign ? x + pad + (barW - energyW) : x + pad;
+      this.hudGfx.fillRect(drawX, energyY, energyW, energyH);
+    }
+
+    // Dash-threshold notch (28% mark) on Energy/Ammo bar
+    const dashMarkOffset = Math.round(barW * (DASH_ENERGY_COST / MAX_ENERGY));
+    const dashMarkX = rightAlign
+      ? x + pad + (barW - dashMarkOffset) - 1
+      : x + pad + dashMarkOffset - 1;
+    this.hudGfx.fillStyle(COLORS.BLACK, 0.75);
+    this.hudGfx.fillRect(dashMarkX, energyY, 2, energyH);
+  }
+
+  private handleRoundEnd(outcome: 'p1' | 'p2' | 'draw'): void {
+    this.roundEnded = true;
+    this.koSlowMoMs = 360;
+    document.body.dataset.state = 'roundover';
+
+    if (outcome === 'p1') {
+      this.p2.dead = true;
+      this.p2.hp = 0;
+      this.p1Score += 1;
+      this.p1ScoreText.setText(String(this.p1Score));
+    } else if (outcome === 'p2') {
+      this.p1.dead = true;
+      this.p1.hp = 0;
+      this.p2Score += 1;
+      this.p2ScoreText.setText(String(this.p2Score));
+    } else {
+      this.p1.dead = true;
+      this.p2.dead = true;
+      this.p1.hp = 0;
+      this.p2.hp = 0;
+    }
+
+    this.lastHudKey = '';
+    this.drawHudIfDirty();
+    sound.win();
+
+    const bannerLine =
+      outcome === 'p1'
+        ? 'PLAYER 1\nWINS'
+        : outcome === 'p2'
+          ? 'PLAYER 2\nWINS'
+          : 'DRAW\nROUND';
+    const bannerColor =
+      outcome === 'p1'
+        ? COLORS.P1_SCORE_HEX
+        : outcome === 'p2'
+          ? COLORS.P2_SCORE_HEX
+          : '#ffffff';
+
+    createPixelText(this, GAME_WIDTH / 2, 74, bannerLine, {
+      fontSize: 46,
+      color: bannerColor,
+      shadowOffset: 4,
+      strokeThickness: 7,
+    }).setDepth(420);
+
+    this.syncBodyDataset();
+
+    this.time.delayedCall(1500, () => {
+      transitionWithShutter(this, 'ArenaScene', {
+        p1Score: this.p1Score,
+        p2Score: this.p2Score,
+        lastArenaIndex: this.arenaIndex,
+      });
+    });
+  }
+
+  private syncBodyDataset(): void {
+    const p1Hp = Math.round(this.p1.hp);
+    const p2Hp = Math.round(this.p2.hp);
+    const p1Energy = Math.round(this.p1.energy);
+    const p2Energy = Math.round(this.p2.energy);
+    const p1Aim = String(Math.round(Phaser.Math.RadToDeg(this.p1.aimAngle)));
+    const p2Aim = String(Math.round(Phaser.Math.RadToDeg(this.p2.aimAngle)));
+    const p1Y = Math.round(this.p1.bodySprite.y);
+    const p2Y = Math.round(this.p2.bodySprite.y);
+    const p1X = Math.round(this.p1.bodySprite.x);
+    const p2X = Math.round(this.p2.bodySprite.x);
+    const fps = Math.round(this.currentFps);
+    const key = `${this.blueprint.id}:${p1Hp}:${p2Hp}:${p1Energy}:${p2Energy}:${this.p1Score}:${this.p2Score}:${this.p1.weaponId}:${this.p2.weaponId}:${p1Aim}:${p2Aim}:${p1X},${p1Y}:${p2X},${p2Y}:${fps}`;
+    if (key === this.lastDatasetKey) return;
+    this.lastDatasetKey = key;
+
+    const ds = document.body.dataset;
+    ds.arena = String(this.blueprint.id);
+    ds.p1Hp = String(p1Hp);
+    ds.p2Hp = String(p2Hp);
+    ds.p1Energy = String(p1Energy);
+    ds.p2Energy = String(p2Energy);
+    ds.p1Score = String(this.p1Score);
+    ds.p2Score = String(this.p2Score);
+    ds.p1Weapon = this.p1.weaponId;
+    ds.p2Weapon = this.p2.weaponId;
+    ds.p1Aim = p1Aim;
+    ds.p2Aim = p2Aim;
+    ds.p1Pos = `${p1X},${p1Y}`;
+    ds.p2Pos = `${p2X},${p2Y}`;
+    ds.fps = String(fps);
+  }
+}
