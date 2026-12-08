@@ -134,6 +134,8 @@ interface Fighter {
   bloom: number;
   /** Per-weapon recovery rate and pause (derived from the weapon's factors). */
   regenPerSec: number;
+  /** Remaining time the jet dash keeps homing in on the opponent. */
+  jetSeekMs: number;
   regenDelayMs: number;
   groundedFrames: number;
   surfaceKind: SurfaceKind;
@@ -905,6 +907,7 @@ export class ArenaScene extends Phaser.Scene {
       burnMs: 0,
       burnTickMs: 0,
       bloom: 0,
+      jetSeekMs: 0,
       cagedMs: 0,
       fireCooldownMs: 250,
       groundedFrames: 0,
@@ -2016,6 +2019,10 @@ export class ArenaScene extends Phaser.Scene {
       this.latchP2.shootJust = false;
 
       this.matter.world.step(FIXED_STEP_MS);
+      this.applyThrustSteering(this.p1, FIXED_STEP_MS);
+      this.applyThrustSteering(this.p2, FIXED_STEP_MS);
+      this.resolvePhasing(this.p1);
+      this.resolvePhasing(this.p2);
       this.updateBlockJoints();
       this.physicsAccumMs -= FIXED_STEP_MS;
       steps++;
@@ -2274,6 +2281,7 @@ export class ArenaScene extends Phaser.Scene {
     }
     if (f.squintMs > 0) f.squintMs -= dtMs;
     if (f.jetActiveMs > 0) f.jetActiveMs -= dtMs;
+    if (f.jetSeekMs > 0) f.jetSeekMs = Math.max(0, f.jetSeekMs - dtMs);
     if (f.jetHitCooldownMs > 0) f.jetHitCooldownMs -= dtMs;
     if (f.shieldMs > 0) f.shieldMs = Math.max(0, f.shieldMs - dtMs);
     if (f.overdriveMs > 0) f.overdriveMs = Math.max(0, f.overdriveMs - dtMs);
@@ -2682,6 +2690,206 @@ export class ArenaScene extends Phaser.Scene {
     }
   }
 
+  /** The opponent, or null when there is nobody left alive to hunt. */
+  private nearestEnemy(f: Fighter): Fighter | null {
+    const other = f.id === 1 ? this.p2 : this.p1;
+    if (!other || other.dead) return null;
+    return other;
+  }
+
+  /**
+   * Direction (unit vector) from the fighter to the nearest opponent, with a
+   * little velocity lead. `locked` is false when there is no target, in which
+   * case the fighter's own aim is used.
+   */
+  private aimAtNearestEnemy(
+    f: Fighter,
+    projectileSpeed: number
+  ): { x: number; y: number; locked: boolean } {
+    const aimX = Math.cos(f.aimAngle);
+    const aimY = Math.sin(f.aimAngle);
+    const target = this.nearestEnemy(f);
+    if (!target) return { x: aimX, y: aimY, locked: false };
+
+    const dx = target.bodySprite.x - f.bodySprite.x;
+    const dy = target.bodySprite.y - f.bodySprite.y;
+    const dist = Math.hypot(dx, dy) || 1;
+
+    // Matter velocity units are px/step at 60Hz, so 1 unit ~= 60 px/s.
+    const travelSec = dist / Math.max(120, projectileSpeed * 60);
+    const leadSec = Phaser.Math.Clamp(travelSec * 0.7, 0, 0.4);
+    const px = dx + target.body.velocity.x * 60 * leadSec;
+    const py = dy + target.body.velocity.y * 60 * leadSec;
+    const len = Math.hypot(px, py) || 1;
+    return { x: px / len, y: py / len, locked: true };
+  }
+
+  /**
+   * Jet Arrow homing: while the thrust window is open the cube steers toward
+   * the nearest opponent instead of flying blind, with a capped turn rate so
+   * the curve is readable and can still be dodged.
+   */
+  private applyThrustSteering(f: Fighter, dtMs: number): void {
+    if (f.jetSeekMs <= 0 || f.dead) return;
+    const target = this.nearestEnemy(f);
+    if (!target) return;
+    const body = f.body;
+    const speed = Math.hypot(body.velocity.x, body.velocity.y);
+    if (speed < 2.5) return;
+
+    const desired = Math.atan2(
+      target.body.position.y - body.position.y,
+      target.body.position.x - body.position.x
+    );
+    const current = Math.atan2(body.velocity.y, body.velocity.x);
+    const maxTurn = (6.2 * dtMs) / 1000;
+    const turn = Phaser.Math.Clamp(
+      Phaser.Math.Angle.Wrap(desired - current),
+      -maxTurn,
+      maxTurn
+    );
+    const next = current + turn;
+    const cruise = Math.min(speed, 16.5);
+    this.matter.body.setVelocity(body, {
+      x: Math.cos(next) * cruise,
+      y: Math.sin(next) * cruise,
+    });
+    f.aimAngle = next;
+    f.facing = Math.cos(next) >= 0 ? 1 : -1;
+    if (Math.random() < 0.5) {
+      this.spawnBurst(
+        f.bodySprite.x - Math.cos(next) * 18,
+        f.bodySprite.y - Math.sin(next) * 18,
+        COLORS.SHIELD_CYAN,
+        1
+      );
+    }
+  }
+
+  /** True when a cube centred on (x, y) is clear of every block and the walls. */
+  private isSpotClear(x: number, y: number, half: number): boolean {
+    if (x - half < 2 || x + half > GAME_WIDTH - 2) return false;
+    if (y - half > GAME_HEIGHT + 60) return false;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
+      if (tb.destroyed) continue;
+      const bb = tb.body.bounds;
+      const ox = Math.min(x + half, bb.max.x) - Math.max(x - half, bb.min.x);
+      const oy = Math.min(y + half, bb.max.y) - Math.max(y - half, bb.min.y);
+      if (ox > 1.5 && oy > 1.5) return false;
+    }
+    return true;
+  }
+
+  /** Deepest AABB overlap between a cube at (x, y) and the level's blocks. */
+  private blockPenetrationAt(x: number, y: number, half: number): number {
+    let worst = 0;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
+      if (tb.destroyed) continue;
+      const bb = tb.body.bounds;
+      const ox = Math.min(x + half, bb.max.x) - Math.max(x - half, bb.min.x);
+      const oy = Math.min(y + half, bb.max.y) - Math.max(y - half, bb.min.y);
+      if (ox > 0 && oy > 0) worst = Math.max(worst, Math.min(ox, oy));
+    }
+    return worst;
+  }
+
+  /**
+   * Anti-phasing guard.
+   *
+   * A cube can end up inside level geometry when a weapon spawns a block on top
+   * of it (piano, cage, boulder), when it is teleported in, or when Matter.js --
+   * which has no continuous collision detection -- resolves a very fast step the
+   * wrong way. Nudging along the shallowest axis just pings the cube into the
+   * neighbouring block, so instead this searches outward for the nearest spot
+   * that is actually clear and drops the cube there, killing the velocity that
+   * was carrying it into the wall. Resting contact (a couple of pixels of
+   * Matter slop) is left alone.
+   */
+  private resolvePhasing(f: Fighter): void {
+    if (f.dead) return;
+    const body = f.body;
+    const half = (PLAYER_SIZE - 4) / 2;
+    const px = body.position.x;
+    const py = body.position.y;
+
+    const pen = this.blockPenetrationAt(px, py, half);
+    if (pen > 6) {
+      const dirs: Array<[number, number]> = [
+        [0, -1],
+        [-1, 0],
+        [1, 0],
+        [0, 1],
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+        [1, 1],
+      ];
+      let found = false;
+      for (let step = 2; step <= 200 && !found; step += 2) {
+        for (let d = 0; d < dirs.length; d++) {
+          const nx = px + dirs[d][0] * step;
+          const ny = py + dirs[d][1] * step;
+          if (!this.isSpotClear(nx, ny, half)) continue;
+          this.tmpVec.x = nx;
+          this.tmpVec.y = ny;
+          this.matter.body.setPosition(body, this.tmpVec);
+          // Keep the tangential slide, drop the part that was boring into the wall.
+          const pushX = dirs[d][0];
+          const pushY = dirs[d][1];
+          const into = body.velocity.x * -pushX + body.velocity.y * -pushY;
+          this.matter.body.setVelocity(body, {
+            x: body.velocity.x + (into > 0 ? pushX * into : 0),
+            y: body.velocity.y + (into > 0 ? pushY * into : 0),
+          });
+          this.spawnBurst(nx, ny + half * 0.6, COLORS.STONE_LIGHT, 3);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        // Completely boxed in: lift straight up so the cube can never sink away.
+        this.tmpVec.x = px;
+        this.tmpVec.y = py - Math.max(pen, 8) - 2;
+        this.matter.body.setPosition(body, this.tmpVec);
+        this.matter.body.setVelocity(body, { x: 0, y: 0 });
+      }
+    }
+
+    // Cubes must never fuse: separate them along their shallowest axis.
+    const other = f.id === 1 ? this.p2 : this.p1;
+    if (!other || other.dead) return;
+    const curX = body.position.x;
+    const curY = body.position.y;
+    const ob = other.body.bounds;
+    const sepX = Math.min(curX + half, ob.max.x) - Math.max(curX - half, ob.min.x);
+    const sepY = Math.min(curY + half, ob.max.y) - Math.max(curY - half, ob.min.y);
+    if (sepX <= 0 || sepY <= 0) return;
+    const stackDepth = Math.min(sepX, sepY);
+    if (stackDepth <= 6) return;
+    const push = stackDepth * 0.5 + 1;
+    if (sepX < sepY) {
+      const dir = curX >= other.body.position.x ? 1 : -1;
+      this.tmpVec.x = curX + dir * push;
+      this.tmpVec.y = curY;
+      this.matter.body.setPosition(body, this.tmpVec);
+      this.matter.body.setVelocity(body, {
+        x: dir * Math.max(2, Math.abs(body.velocity.x) * 0.3),
+        y: body.velocity.y,
+      });
+    } else {
+      const dir = curY >= other.body.position.y ? 1 : -1;
+      this.tmpVec.x = curX;
+      this.tmpVec.y = curY + dir * push;
+      this.matter.body.setPosition(body, this.tmpVec);
+      this.matter.body.setVelocity(body, {
+        x: body.velocity.x,
+        y: dir * Math.max(2, Math.abs(body.velocity.y) * 0.3),
+      });
+    }
+  }
+
   private fireWeapon(f: Fighter): void {
     const spec = WEAPON_SPECS[f.weaponId];
     const hasEnergy = f.overdriveMs > 0 || f.energy >= spec.energyCost;
@@ -2899,12 +3107,17 @@ export class ArenaScene extends Phaser.Scene {
 
       // --------------------------------------------------------------- thrust
       case 'thrust': {
-        // Jet Arrow: no projectile - the fighter is the projectile.
+        // Jet Arrow: no projectile - the fighter is the projectile, and the
+        // launch is auto-aimed at the nearest opponent (aimed manually when
+        // nobody is left to hunt).
         sound.dash();
+        const assist = this.aimAtNearestEnemy(f, 16.5);
         f.jetActiveMs = 340;
+        f.jetSeekMs = 340;
+        f.aimAngle = Math.atan2(assist.y, assist.x);
         this.matter.body.setVelocity(body, {
-          x: dirX * 16.5,
-          y: dirY * 15.5 - 3.0,
+          x: assist.x * 16.5,
+          y: assist.y * 15.5 - (assist.locked ? 1.2 : 3.0),
         });
         this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.SHIELD_CYAN, 10);
         break;

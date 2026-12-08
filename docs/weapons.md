@@ -15,10 +15,33 @@ share firing code. The HUD shows the weapon name + tagline under each HP bar.
 | Boulder Cannon | `roller` | Heavy round rock with near-zero friction: it **rolls for ~7 s** and grinds blocks apart | Bowl it along the floor; it keeps threatening after it misses |
 | Grand Piano | `drop` | No forward shot: the piano **falls from the ceiling** where you aim (250 px ahead) | Aim beside an opponent so the drop lands on them |
 | Cage Launcher | `trap` | Lobbed cage that **locks the target in place** for ~2 s (low damage) | Set up a free follow-up hit or a stage hazard push |
-| Jet Arrow | `thrust` | No projectile: **you become the projectile** (340 ms dash, 27 on contact) | Gap-close, body-check, or escape over a pit |
+| Jet Arrow | `thrust` | No projectile: **you become the projectile** — the dash auto-aims at the nearest opponent and keeps steering at it for 340 ms, 27 on contact | Gap-close, body-check, or curve round a corner; fire it near cover and it chases the enemy for you |
 | Rocket Launcher | `rocket` | Splash damage in a 135 px blast + **launch kick**: fire downward to rocket-jump | Use the floor to reposition; splash works around corners |
 | Laser Cannon | `beam` | Instant piercing lance that **lingers ~300 ms** as a hot wall (extra hit for anyone who walks into it) | Deny a lane, then punish the dodge |
 | Crystal Staff | `homing` | Slow crystal that **steers toward the opponent** (3.6 rad/s turn cap, 1.9 s life) | Fire around cover and let it curve back |
+
+## Collision integrity (cubes never phase)
+
+Cubes are 48 px core hitboxes inside 52 px sprites, simulated at a fixed 90 Hz.
+Matter.js has no continuous collision detection, so three guards keep bodies
+honest:
+
+- **Stepping that cannot outrun a block** — the fastest dash moves ~16 px per
+  90 Hz step against 40 px blocks, so a cube can never jump clean over a wall
+  in one step; the only residue is a couple of pixels of contact slop.
+- **Deep-overlap recovery** (`resolvePhasing`) — when a block is spawned on top
+  of a cube (piano, cage, boulder) or a very fast step resolves the wrong way,
+  the scene searches outward from the cube for the nearest spot that is clear
+  and drops it there, killing only the velocity that pointed into the wall. It
+  no longer nudges along a single axis, which used to ping-pong a cube between
+  neighbouring blocks.
+- **Cube-vs-cube separation** — two cubes that overlap by more than a few
+  pixels are pushed apart along their shallowest axis, so they can never fuse
+  into one or pass through each other on a head-on dash.
+
+Measured with the in-page probe (`window.__ff`): block penetration stays under
+~2 px while idle, running, jumping and dashing, and cube-vs-cube overlap stays
+under ~1 px across arenas 3, 8 and 10.
 
 ## Rules
 
