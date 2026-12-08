@@ -29,3 +29,47 @@ share firing code. The HUD shows the weapon name + tagline under each HP bar.
   energy cost at or below 45 for all twelve weapons.
 - Every weapon must keep a distinct `archetype` — enforced by
   `src/game/rules.test.ts` ("every weapon has its own firing archetype").
+
+## Ammo / energy recharge (per weapon)
+
+The bar is shared by shooting and dashing, but **every weapon recharges at its
+own rate** — derived from that weapon's own factors in
+`deriveEnergyProfile()` (`src/game/rules.ts`):
+
+```
+discharge  = energyCost * 1000 / cooldownMs          // energy/sec while held
+margin     = 1.38 - 0.35 * (weight - 1)              // heavier = smaller deficit
+regen      = clamp(discharge / margin, 20, 34)       // energy/sec while moving
+idleRegen  = regen * 1.21                            // standing still
+delay      = clamp(cooldownMs * 0.2 + 40, 90, 280)   // pause before recovery
+```
+
+Because `margin > 1`, **holding fire always out-spends recharge** (the bar is a
+real resource), but never by more than ~45 %, so short taps recover in a couple
+of seconds. Heavy weapons get a smaller deficit and a longer pause: they fire
+slowly and mostly spend the bar on dashes, while spray weapons restart almost
+immediately after you let go.
+
+| Weapon | Cost | Cooldown | Discharge | Regen (move) | Regen (idle) | Delay | Full refill | Time per dash (28) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Duelist Sidearm | 18 | 620 ms | 29.0/s | 20.7/s | 25.1/s | 164 ms | 4.83 s | 1.35 s |
+| Rattle SMG | 4.5 | 140 ms | 32.1/s | 23.0/s | 27.9/s | 90 ms | 4.35 s | 1.22 s |
+| Rail Sniper | 32 | 960 ms | 33.3/s | 24.5/s | 29.7/s | 232 ms | 4.08 s | 1.14 s |
+| Burner | 3.2 | 90 ms | 35.6/s | 25.9/s | 31.4/s | 90 ms | 3.86 s | 1.08 s |
+| Bouncy Plasma | 14 | 490 ms | 28.6/s | 20.5/s | 24.9/s | 138 ms | 4.88 s | 1.37 s |
+| Boulder Cannon | 26 | 860 ms | 30.2/s | 22.4/s | 27.2/s | 212 ms | 4.46 s | 1.25 s |
+| Grand Piano | 42 | 1120 ms | 37.5/s | 28.2/s | 34.2/s | 264 ms | 3.55 s | 0.99 s |
+| Cage Launcher | 20 | 650 ms | 30.8/s | 22.4/s | 27.2/s | 170 ms | 4.46 s | 1.25 s |
+| Jet Arrow | 26 | 680 ms | 38.2/s | 27.2/s | 33.0/s | 176 ms | 3.68 s | 1.03 s |
+| Rocket Launcher | 38 | 1020 ms | 37.3/s | 27.7/s | 33.6/s | 244 ms | 3.61 s | 1.01 s |
+| Laser Cannon | 35 | 1000 ms | 35.0/s | 25.8/s | 31.3/s | 240 ms | 3.88 s | 1.09 s |
+| Crystal Staff | 34 | 980 ms | 34.7/s | 25.1/s | 30.5/s | 236 ms | 3.98 s | 1.12 s |
+
+Dashing spends 28 energy and forces a recovery pause of
+`max(150 ms, 0.75 * delay)`, so heavy kits are punished a little more for
+dash-spamming. The HUD tagline under each HP bar shows the live rate
+(`... · REC 23/S`).
+
+Guardrails in `src/game/rules.test.ts`: regen stays inside 20–34 /s, delay
+inside 90–280 ms, drain margin inside 1.15–1.45, full refill inside 2.9–4.9 s,
+and `discharge > idleRegen` for every weapon (no infinite ammo).

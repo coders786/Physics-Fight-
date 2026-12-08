@@ -4,8 +4,16 @@ import {
   BlockMaterial,
   COLORS,
   DASH_ENERGY_COST,
-  ENERGY_REGEN_IDLE_PER_SEC,
+  ENERGY_DELAY_BASE_MS,
+  ENERGY_DELAY_COOLDOWN_RATIO,
+  ENERGY_DELAY_MAX_MS,
+  ENERGY_DELAY_MIN_MS,
+  ENERGY_DRAIN_MARGIN,
+  ENERGY_IDLE_MULTIPLIER,
+  ENERGY_REGEN_MAX,
+  ENERGY_REGEN_MIN,
   ENERGY_REGEN_PER_SEC,
+  ENERGY_WEIGHT_RELIEF,
   GAME_HEIGHT,
   GAME_WIDTH,
   GROUND_HEIGHT,
@@ -129,6 +137,53 @@ export function getDashBarState(
   );
 }
 
+export interface EnergyProfile {
+  /** Recovery rate while running (energy per second). */
+  regenPerSec: number;
+  /** Pause before that recovery starts, after spending. */
+  regenDelayMs: number;
+}
+
+/**
+ * Ammo/energy recharge derived from a weapon's own factors, so every weapon
+ * gets a recovery curve that matches how it spends:
+ *
+ * - `discharge` = energyCost / cooldownMs: how fast the bar empties while held.
+ * - `regen`     = discharge / drainMargin, so holding fire always out-spends
+ *   recharge (energy stays meaningful) while short taps recover in a couple of
+ *   seconds.
+ * - margin shrinks as the weapon gets heavier, because slow heavy weapons
+ *   spend most of the bar on dashes rather than shots.
+ * - the pause before recovery scales with cooldown: spray weapons restart in
+ *   ~90 ms, a Grand Piano takes ~260 ms.
+ */
+export function deriveEnergyProfile(spec: {
+  energyCost: number;
+  cooldownMs: number;
+  weight: number;
+}): EnergyProfile {
+  const discharge = (spec.energyCost * 1000) / spec.cooldownMs;
+  const margin = Math.max(
+    1.05,
+    ENERGY_DRAIN_MARGIN - ENERGY_WEIGHT_RELIEF * (spec.weight - 1)
+  );
+  const regenPerSec = Math.min(
+    ENERGY_REGEN_MAX,
+    Math.max(ENERGY_REGEN_MIN, discharge / margin)
+  );
+  const regenDelayMs = Math.min(
+    ENERGY_DELAY_MAX_MS,
+    Math.max(
+      ENERGY_DELAY_MIN_MS,
+      spec.cooldownMs * ENERGY_DELAY_COOLDOWN_RATIO + ENERGY_DELAY_BASE_MS
+    )
+  );
+  return {
+    regenPerSec: Math.round(regenPerSec * 10) / 10,
+    regenDelayMs: Math.round(regenDelayMs),
+  };
+}
+
 export function computeEnergyStep(params: {
   energy: number;
   maxEnergy?: number;
@@ -137,6 +192,10 @@ export function computeEnergyStep(params: {
   overdriveMs: number;
   isGrounded: boolean;
   isMoving: boolean;
+  /** Weapon-specific recovery rate (defaults to the global fallback). */
+  regenPerSec?: number;
+  /** Standing still multiplies the rate by this (defaults to the global ratio). */
+  idleMultiplier?: number;
 }): { nextEnergy: number; nextRegenDelayMs: number } {
   const {
     energy,
@@ -146,6 +205,8 @@ export function computeEnergyStep(params: {
     overdriveMs,
     isGrounded,
     isMoving,
+    regenPerSec = ENERGY_REGEN_PER_SEC,
+    idleMultiplier = ENERGY_IDLE_MULTIPLIER,
   } = params;
 
   if (overdriveMs > 0) {
@@ -154,8 +215,9 @@ export function computeEnergyStep(params: {
   if (regenDelayMs > 0) {
     return { nextEnergy: energy, nextRegenDelayMs: Math.max(0, regenDelayMs - dtMs) };
   }
-  const rate =
-    isGrounded && !isMoving ? ENERGY_REGEN_IDLE_PER_SEC : ENERGY_REGEN_PER_SEC;
+  const movingRate = regenPerSec;
+  const idleRate = regenPerSec * idleMultiplier;
+  const rate = isGrounded && !isMoving ? idleRate : movingRate;
   const nextEnergy = Math.min(maxEnergy, energy + rate * (dtMs / 1000));
   return { nextEnergy, nextRegenDelayMs: 0 };
 }

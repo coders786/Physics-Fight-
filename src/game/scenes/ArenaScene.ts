@@ -16,7 +16,7 @@ import {
   COLORS,
   DASH_COOLDOWN_MS,
   DASH_ENERGY_COST,
-  ENERGY_REGEN_DELAY_MS,
+  DASH_REGEN_DELAY_MS,
   FIXED_STEP_MS,
   GAME_HEIGHT,
   GAME_WIDTH,
@@ -41,6 +41,7 @@ import {
   computeDamageAndKnockback,
   computeEdgeEquilibrium,
   computeEnergyStep,
+  deriveEnergyProfile,
   computeJointStress,
   computeJumpHoldStep,
   computeMovementStep,
@@ -131,6 +132,9 @@ interface Fighter {
   fireCooldownMs: number;
   /** SMG spray accuracy bloom (0 = laser-steady trigger, 1 = fully sprayed). */
   bloom: number;
+  /** Per-weapon recovery rate and pause (derived from the weapon's factors). */
+  regenPerSec: number;
+  regenDelayMs: number;
   groundedFrames: number;
   surfaceKind: SurfaceKind;
   groundNormalY: number;
@@ -822,6 +826,7 @@ export class ArenaScene extends Phaser.Scene {
       .setDepth(14);
 
     const weaponWeight = WEAPON_SPECS[weaponId].weight;
+    const energyProfile = deriveEnergyProfile(WEAPON_SPECS[weaponId]);
     // Tight 48x48 core hitbox (2x supersampled source is 104x104 -> 96x96 before 0.5 scale) with 1.5px chamfer
     const hitSide2x = (PLAYER_SIZE - 4) * 2;
     const bodySprite = this.matter.add.image(x, y, texKey, undefined, {
@@ -889,6 +894,8 @@ export class ArenaScene extends Phaser.Scene {
         diagMemoryMs: 0,
       },
       energy: MAX_ENERGY,
+      regenPerSec: energyProfile.regenPerSec,
+      regenDelayMs: energyProfile.regenDelayMs,
       energyRegenDelayMs: 0,
       lowEnergyFlashMs: 0,
       dashCooldownMs: 0,
@@ -1015,14 +1022,18 @@ export class ArenaScene extends Phaser.Scene {
       strokeThickness: 4,
       originX: 1,
     }).setDepth(401);
-    this.p1WeaponTag = createPixelText(this, 0, 0, p1Spec.tagline, {
+    // Tag line also shows this weapon's own recharge rate, because ammo
+    // recovery is tuned per weapon rather than shared.
+    const p1Tag = `${p1Spec.tagline}  \u00b7  REC ${deriveEnergyProfile(p1Spec).regenPerSec}/S`;
+    const p2Tag = `${p2Spec.tagline}  \u00b7  REC ${deriveEnergyProfile(p2Spec).regenPerSec}/S`;
+    this.p1WeaponTag = createPixelText(this, 0, 0, p1Tag, {
       fontSize: 10,
       color: '#bfe6df',
       shadowOffset: 2,
       strokeThickness: 3,
       originX: 0,
     }).setDepth(401);
-    this.p2WeaponTag = createPixelText(this, 0, 0, p2Spec.tagline, {
+    this.p2WeaponTag = createPixelText(this, 0, 0, p2Tag, {
       fontSize: 10,
       color: '#bfe6df',
       shadowOffset: 2,
@@ -2294,6 +2305,7 @@ export class ArenaScene extends Phaser.Scene {
       overdriveMs: f.overdriveMs,
       isGrounded,
       isMoving: input.left || input.right,
+      regenPerSec: f.regenPerSec,
     });
     f.energy = energyStep.nextEnergy;
     f.energyRegenDelayMs = energyStep.nextRegenDelayMs;
@@ -2531,7 +2543,7 @@ export class ArenaScene extends Phaser.Scene {
           f.dashActiveMs = MOVE.dashMs;
           if (f.overdriveMs <= 0) {
             f.energy = Math.max(0, f.energy - DASH_ENERGY_COST);
-            f.energyRegenDelayMs = ENERGY_REGEN_DELAY_MS;
+            f.energyRegenDelayMs = Math.max(DASH_REGEN_DELAY_MS, f.regenDelayMs * 0.75);
           }
 
           let dx = (input.right ? 1 : 0) - (input.left ? 1 : 0);
@@ -2678,7 +2690,7 @@ export class ArenaScene extends Phaser.Scene {
 
     if (f.overdriveMs <= 0) {
       f.energy = Math.max(0, f.energy - spec.energyCost);
-      f.energyRegenDelayMs = ENERGY_REGEN_DELAY_MS;
+      f.energyRegenDelayMs = f.regenDelayMs;
     }
 
     f.fireCooldownMs = spec.cooldownMs;

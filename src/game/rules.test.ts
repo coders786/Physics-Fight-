@@ -7,6 +7,11 @@ import {
   MAX_ENERGY,
   OVERDRIVE_DURATION_MS,
   WEAPON_SPECS,
+  ENERGY_DELAY_MAX_MS,
+  ENERGY_DELAY_MIN_MS,
+  ENERGY_IDLE_MULTIPLIER,
+  ENERGY_REGEN_MAX,
+  ENERGY_REGEN_MIN,
 } from './constants';
 import {
   ARENAS,
@@ -15,6 +20,7 @@ import {
   computeDamageAndKnockback,
   computeEdgeEquilibrium,
   computeEnergyStep,
+  deriveEnergyProfile,
   computeJointStress,
   computeJumpHoldStep,
   computeMovementStep,
@@ -51,6 +57,57 @@ test('all 12 weapons and 10 arenas are defined cleanly and DPS/weights/energy ar
       assert.ok(b.rowFromBottom >= 0 && b.rowFromBottom <= 10);
     }
   }
+});
+
+test('per-weapon ammo recharge is derived from cost/cooldown/weight', () => {
+  for (const id of ALL_WEAPON_IDS) {
+    const spec = WEAPON_SPECS[id];
+    const profile = deriveEnergyProfile(spec);
+    const discharge = (spec.energyCost * 1000) / spec.cooldownMs;
+
+    // Recovery must stay inside a sane band for both the ammo and dash budgets.
+    assert.ok(
+      profile.regenPerSec >= ENERGY_REGEN_MIN && profile.regenPerSec <= ENERGY_REGEN_MAX,
+      `${id} regen ${profile.regenPerSec} out of range`
+    );
+    assert.ok(
+      profile.regenDelayMs >= ENERGY_DELAY_MIN_MS && profile.regenDelayMs <= ENERGY_DELAY_MAX_MS,
+      `${id} regen delay ${profile.regenDelayMs} out of range`
+    );
+
+    // Holding fire must always out-spend recharge, even standing still.
+    const idleRegen = profile.regenPerSec * ENERGY_IDLE_MULTIPLIER;
+    assert.ok(
+      discharge > idleRegen,
+      `${id} recharges faster than it discharges (${discharge.toFixed(1)} vs ${idleRegen.toFixed(1)})`
+    );
+
+    // ...but never by so much that a weapon starves or refills absurdly fast.
+    const margin = discharge / profile.regenPerSec;
+    assert.ok(
+      margin >= 1.15 && margin <= 1.45,
+      `${id} drain margin ${margin.toFixed(2)} outside 1.15..1.45`
+    );
+    const fullRefillSec = MAX_ENERGY / profile.regenPerSec;
+    assert.ok(
+      fullRefillSec >= 2.9 && fullRefillSec <= 4.9,
+      `${id} full refill ${fullRefillSec.toFixed(1)}s outside 2.9..4.9s`
+    );
+
+    // Recovery pause tracks the weapon's cadence: spray restarts fast, heavy
+    // single-shot weapons take noticeably longer.
+    if (spec.cooldownMs < 300) {
+      assert.ok(profile.regenDelayMs <= 110, `${id} spray delay too slow`);
+    }
+    if (spec.cooldownMs >= 900) {
+      assert.ok(profile.regenDelayMs >= 200, `${id} heavy delay too quick`);
+    }
+  }
+
+  // Heavier weapons keep a smaller discharge deficit than light ones.
+  const light = deriveEnergyProfile(WEAPON_SPECS.jet).regenDelayMs;
+  const heavy = deriveEnergyProfile(WEAPON_SPECS.piano).regenDelayMs;
+  assert.ok(heavy > light, 'heavy weapons should recover later than light ones');
 });
 
 test('every weapon has its own firing archetype (no shared mechanics)', () => {

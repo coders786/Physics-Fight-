@@ -52,10 +52,32 @@ export const MOVE = {
 };
 export const JUMP_HOLD_MAX_MS = 300;
 export const MAX_ENERGY = 100;
+/** Fallback recovery used when no weapon profile is supplied. */
 export const ENERGY_REGEN_PER_SEC = 28;
 export const ENERGY_REGEN_IDLE_PER_SEC = 34;
 export const ENERGY_REGEN_DELAY_MS = 160;
 export const DASH_ENERGY_COST = 28;
+
+// --- Per-weapon ammo recharge model -----------------------------------------
+// Recharge is derived from each weapon's own factors instead of one flat rate:
+//   discharge (energy/sec while held) = energyCost / cooldownMs
+//   recharge  (energy/sec)            = discharge / drainMargin
+// A margin above 1 guarantees holding fire always empties the bar, and the
+// margin shrinks as the weapon gets heavier (slow weapons spend most of their
+// bar on dashes, not on shots).
+export const ENERGY_DRAIN_MARGIN = 1.38;
+export const ENERGY_WEIGHT_RELIEF = 0.35;
+export const ENERGY_REGEN_MIN = 20;
+export const ENERGY_REGEN_MAX = 34;
+/** Standing still recharges this much faster than running. */
+export const ENERGY_IDLE_MULTIPLIER = ENERGY_REGEN_IDLE_PER_SEC / ENERGY_REGEN_PER_SEC;
+/** Recovery starts later for slow, heavy weapons than for fast ones. */
+export const ENERGY_DELAY_COOLDOWN_RATIO = 0.2;
+export const ENERGY_DELAY_BASE_MS = 40;
+export const ENERGY_DELAY_MIN_MS = 90;
+export const ENERGY_DELAY_MAX_MS = 280;
+/** Dashes always pause recharge for at least this long. */
+export const DASH_REGEN_DELAY_MS = 150;
 export const DASH_COOLDOWN_MS = 240;
 export const DASH_RECHARGE_MS = 1750;
 export const OVERDRIVE_DURATION_MS = 5500;
@@ -188,7 +210,7 @@ export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
     knockback: 0.05,
     recoil: 0.02,
     weight: 0.94,
-    energyCost: 14,
+    energyCost: 18,
   },
   // Spray: cheapest bullets, accuracy blooms while the trigger is held.
   smg: {
