@@ -4,7 +4,6 @@ import {
   createPixelText,
   createReturnButton,
   createViewportBackdrop,
-  drawArenaBackdrop,
   fitWorldCamera,
   getWorldView,
 } from '../backdrop';
@@ -112,6 +111,12 @@ const WEAPON_HOLD: Record<WeaponId, WeaponHold> = {
  * whatever the screen size, and keeps muzzles, hand offsets and hit sparks in
  * the same units.
  */
+/** Scale a packed 0xRRGGBB colour's brightness (clamped). */
+function darkenHex(color: number, factor: number): number {
+  const ch = (shift: number) => Math.max(0, Math.min(255, Math.round(((color >> shift) & 0xff) * factor)));
+  return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
 const WEAPON_DRAWN_WIDTH: Record<WeaponId, number> = {
   handgun: 52,
   smg: 68,
@@ -407,7 +412,6 @@ export class ArenaScene extends Phaser.Scene {
     document.body.dataset.state = 'playing';
     ensureGameTextures(this);
     fitWorldCamera(this);
-    drawArenaBackdrop(this, -100);
     playShutterReveal(this, { shutterReveal: this.shutterReveal });
 
     this.blocks.length = 0;
@@ -1113,14 +1117,14 @@ export class ArenaScene extends Phaser.Scene {
     const p2Tag = `${p2Spec.tagline}  \u00b7  REC ${deriveEnergyProfile(p2Spec).regenPerSec}/S`;
     this.p1WeaponTag = createPixelText(this, 0, 0, p1Tag, {
       fontSize: 10,
-      color: '#bfe6df',
+      color: '#ffd9b0',
       shadowOffset: 2,
       strokeThickness: 3,
       originX: 0,
     }).setDepth(401);
     this.p2WeaponTag = createPixelText(this, 0, 0, p2Tag, {
       fontSize: 10,
-      color: '#bfe6df',
+      color: '#ffd9b0',
       shadowOffset: 2,
       strokeThickness: 3,
       originX: 1,
@@ -1129,13 +1133,13 @@ export class ArenaScene extends Phaser.Scene {
     // Match-start arena classification badge (Grounded vs Abyss)
     const isGrounded = this.blueprint.hasGroundFloor;
     const badgeColor = isGrounded ? COLORS.GRASS_TOP : COLORS.BURN_ORANGE;
-    const badgeColorHex = isGrounded ? '#59B52A' : '#FF7B1C';
+    const badgeColorHex = isGrounded ? '#8CF58A' : '#FF9B4C';
     const badgeTitle = isGrounded ? '[ GROUNDED ARENA ]' : '[ NO GROUND \u00b7 ABYSS ]';
     const badgeSubtitle = isGrounded ? 'SOLID BEDROCK PLATFORM' : 'BOTTOM VOID \u00b7 FALLING IS FATAL';
 
     const badgeContainer = this.add.container(GAME_WIDTH / 2, 72).setDepth(410);
     const badgeBg = this.add.graphics();
-    badgeBg.fillStyle(0x0a1012, 0.9);
+    badgeBg.fillStyle(0x120e1e, 0.92);
     badgeBg.lineStyle(2, badgeColor, 1);
     badgeBg.strokeRect(-160, -18, 320, 36);
     badgeBg.fillRect(-160, -18, 320, 36);
@@ -4313,32 +4317,56 @@ export class ArenaScene extends Phaser.Scene {
   ): void {
     const totalW = barW + pad * 2;
     const totalH = hpH + energyH + pad * 3;
+    const accent = f.id === 1 ? COLORS.P1_PRIMARY : COLORS.P2_PRIMARY;
+    const accentLight = f.id === 1 ? COLORS.P1_LIGHT : COLORS.P2_LIGHT;
 
-    this.hudGfx.fillStyle(f.lowEnergyFlashMs > 0 ? 0xff4242 : COLORS.BLACK, 1);
+    // Panel: hard black frame, dark glass, a lit rim in the fighter's colour.
+    this.hudGfx.fillStyle(f.lowEnergyFlashMs > 0 ? 0xff4242 : 0x05040a, 1);
+    this.hudGfx.fillRect(x - 2, y - 2, totalW + 4, totalH + 4);
+    this.hudGfx.fillStyle(0x14101f, 1);
     this.hudGfx.fillRect(x, y, totalW, totalH);
-    if (f.lowEnergyFlashMs > 0) {
-      this.hudGfx.fillStyle(COLORS.BLACK, 1);
-      this.hudGfx.fillRect(x + 2, y + 2, totalW - 4, totalH - 4);
-    }
+    this.hudGfx.fillGradientStyle(accentLight, accent, 0x14101f, 0x14101f, 0.85, 0.85, 1, 1);
+    this.hudGfx.fillRect(x, y, totalW, Math.max(3, Math.round(hpH * 0.28)));
 
     const hpRatio = f.dead ? 0 : Math.max(0, f.hp / PLAYER_MAX_HP);
     const ghostRatio = f.dead ? 0 : Math.max(hpRatio, Math.min(1, f.hpGhost / PLAYER_MAX_HP));
     const hpColor = getHealthBarColor(hpRatio);
-    this.hudGfx.fillStyle(0x161616, 1);
+
+    // Health trough
+    this.hudGfx.fillStyle(0x0a0712, 1);
     this.hudGfx.fillRect(x + pad, y + pad, barW, hpH);
 
     const ghostW = Math.round(barW * ghostRatio);
     if (ghostW > 0) {
-      this.hudGfx.fillStyle(0xffffff, 0.55);
+      this.hudGfx.fillStyle(0xff7d7d, 0.85);
       const ghostX = rightAlign ? x + pad + (barW - ghostW) : x + pad;
       this.hudGfx.fillRect(ghostX, y + pad, ghostW, hpH);
     }
 
     const fillW = Math.round(barW * hpRatio);
     if (fillW > 0) {
-      this.hudGfx.fillStyle(hpColor, 1);
       const drawX = rightAlign ? x + pad + (barW - fillW) : x + pad;
+      this.hudGfx.fillGradientStyle(
+        darkenHex(hpColor, 1.35),
+        darkenHex(hpColor, 1.35),
+        darkenHex(hpColor, 0.62),
+        darkenHex(hpColor, 0.62),
+        1,
+        1,
+        1,
+        1
+      );
       this.hudGfx.fillRect(drawX, y + pad, fillW, hpH);
+      // Glass highlight along the top third of the fill.
+      this.hudGfx.fillStyle(0xffffff, 0.32);
+      this.hudGfx.fillRect(drawX, y + pad + 1, fillW, Math.max(1, Math.round(hpH * 0.22)));
+    }
+
+    // Segment ticks every 10% so damage is readable at a glance.
+    for (let i = 1; i < 10; i++) {
+      const tickX = x + pad + Math.round((barW * i) / 10);
+      this.hudGfx.fillStyle(0x05040a, 0.55);
+      this.hudGfx.fillRect(tickX, y + pad, 1, hpH);
     }
 
     const energyState = getEnergyBarState(
@@ -4349,13 +4377,24 @@ export class ArenaScene extends Phaser.Scene {
       OVERDRIVE_DURATION_MS
     );
     const energyY = y + pad * 2 + hpH;
-    this.hudGfx.fillStyle(0x111926, 1);
+    this.hudGfx.fillStyle(0x0a0712, 1);
     this.hudGfx.fillRect(x + pad, energyY, barW, energyH);
     const energyW = Math.round(barW * energyState.ratio);
     if (energyW > 0) {
-      this.hudGfx.fillStyle(energyState.color, 1);
       const drawX = rightAlign ? x + pad + (barW - energyW) : x + pad;
+      this.hudGfx.fillGradientStyle(
+        darkenHex(energyState.color, 1.5),
+        darkenHex(energyState.color, 1.5),
+        darkenHex(energyState.color, 0.6),
+        darkenHex(energyState.color, 0.6),
+        1,
+        1,
+        1,
+        1
+      );
       this.hudGfx.fillRect(drawX, energyY, energyW, energyH);
+      this.hudGfx.fillStyle(0xffffff, 0.4);
+      this.hudGfx.fillRect(drawX, energyY, energyW, 1);
     }
 
     // Dash-threshold notch (28% mark) on Energy/Ammo bar
@@ -4363,8 +4402,8 @@ export class ArenaScene extends Phaser.Scene {
     const dashMarkX = rightAlign
       ? x + pad + (barW - dashMarkOffset) - 1
       : x + pad + dashMarkOffset - 1;
-    this.hudGfx.fillStyle(COLORS.BLACK, 0.75);
-    this.hudGfx.fillRect(dashMarkX, energyY, 2, energyH);
+    this.hudGfx.fillStyle(accentLight, 0.9);
+    this.hudGfx.fillRect(dashMarkX, energyY - 1, 2, energyH + 2);
   }
 
   private handleRoundEnd(outcome: 'p1' | 'p2' | 'draw'): void {

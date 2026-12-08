@@ -3,7 +3,6 @@ import { sound } from '../audio';
 import {
   createPixelText,
   createViewportBackdrop,
-  drawArenaBackdrop,
   fitWorldCamera,
 } from '../backdrop';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../constants';
@@ -42,7 +41,6 @@ export class TitleScene extends Phaser.Scene {
     ensureGameTextures(this);
     fitWorldCamera(this);
     createViewportBackdrop(this, { mode: 'grounded' });
-    drawArenaBackdrop(this, -100);
     playShutterReveal(this, data);
 
     // Check ?autostart=1 for automated testability

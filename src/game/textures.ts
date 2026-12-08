@@ -24,6 +24,26 @@ function hexCss(num: number): string {
   return `#${num.toString(16).padStart(6, '0')}`;
 }
 
+/** Lighten (t > 0) or darken (t < 0) a hex colour by a fraction. */
+function shade(hex: string, t: number): string {
+  const n = parseInt(hex.replace('#', ''), 16);
+  const r = (n >> 16) & 0xff;
+  const g = (n >> 8) & 0xff;
+  const b = n & 0xff;
+  const mix = (c: number) => Math.round(t >= 0 ? c + (255 - c) * t : c * (1 + t));
+  return `#${((mix(r) << 16) | (mix(g) << 8) | mix(b)).toString(16).padStart(6, '0')}`;
+}
+
+/** Sunset rim light: the top edge of everything catches the setting sun. */
+function sunsetRim(ctx: CanvasRenderingContext2D, w: number): void {
+  ctx.fillStyle = '#ffae5c';
+  ctx.globalAlpha = 0.3;
+  ctx.fillRect(3, 3, w - 6, 2);
+  ctx.globalAlpha = 0.14;
+  ctx.fillRect(3, 5, w - 6, 2);
+  ctx.globalAlpha = 1;
+}
+
 function drawOutlinedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -103,13 +123,26 @@ function drawPlayerBody(
   lightHex: string
 ): void {
   const b = 3;
-  ctx.fillStyle = '#000000';
+  ctx.fillStyle = '#07060e';
   ctx.fillRect(0, 0, w, h);
 
-  ctx.fillStyle = primaryHex;
+  // Body with a top-lit vertical gradient, like a chunky arcade sprite.
+  const body = ctx.createLinearGradient(0, b, 0, h - b);
+  body.addColorStop(0, lightHex);
+  body.addColorStop(0.42, primaryHex);
+  body.addColorStop(1, shade(primaryHex, -0.34));
+  ctx.fillStyle = body;
   ctx.fillRect(b, b, w - b * 2, h - b * 2);
 
-  // Subtle diagonal lighter-tone sheen across upper-left half
+  // Rim light along the top and left, deep shadow along the bottom right.
+  ctx.fillStyle = lightHex;
+  ctx.fillRect(b, b, w - b * 2, 2);
+  ctx.fillRect(b, b, 2, h - b * 2);
+  ctx.fillStyle = shade(primaryHex, -0.5);
+  ctx.fillRect(b, h - b - 3, w - b * 2, 3);
+  ctx.fillRect(w - b - 3, b, 3, h - b * 2);
+
+  // Diagonal specular sheen across the upper-left half.
   ctx.save();
   ctx.beginPath();
   ctx.moveTo(b, b);
@@ -118,7 +151,7 @@ function drawPlayerBody(
   ctx.closePath();
   ctx.clip();
   ctx.fillStyle = lightHex;
-  ctx.globalAlpha = 0.45;
+  ctx.globalAlpha = 0.22;
   ctx.fillRect(b, b, w - b * 2, h - b * 2);
   ctx.restore();
 }
@@ -164,31 +197,65 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     drawPlayerIcon(ctx, w, h, hexCss(COLORS.P2_PRIMARY), hexCss(COLORS.P2_LIGHT));
   });
 
-  // Wooden Crate (58x58, warm tan beveled square with 4 vertical center plank lines)
+  // Wooden Crate (58x58): top-lit gradient planks, dark seams, corner bolts.
   makeCanvas(scene, 'block_wood', BLOCK_SIZE, BLOCK_SIZE, (ctx, w, h) => {
-    drawOutlinedRect(ctx, 0, 0, w, h, hexCss(COLORS.WOOD_BASE), 3);
-    // Bevel highlights
+    const base = hexCss(COLORS.WOOD_BASE);
+    ctx.fillStyle = '#08060a';
+    ctx.fillRect(0, 0, w, h);
+
+    const fill = ctx.createLinearGradient(0, 3, w * 0.6, h);
+    fill.addColorStop(0, hexCss(COLORS.WOOD_LIGHT));
+    fill.addColorStop(0.55, base);
+    fill.addColorStop(1, hexCss(COLORS.WOOD_DARK));
+    ctx.fillStyle = fill;
+    ctx.fillRect(3, 3, w - 6, h - 6);
+
+    // Plank seams with a 1px highlight on their leading edge.
+    const planks = [14, 24, 34, 44];
+    for (const px of planks) {
+      ctx.fillStyle = shade(hexCss(COLORS.WOOD_DARK), -0.35);
+      ctx.fillRect(px, 6, 3, h - 12);
+      ctx.fillStyle = hexCss(COLORS.WOOD_LIGHT);
+      ctx.fillRect(px + 3, 6, 1, h - 12);
+    }
+
+    // Frame: inset border with light top/left and shadow bottom/right.
     ctx.fillStyle = hexCss(COLORS.WOOD_LIGHT);
     ctx.fillRect(3, 3, w - 6, 4);
     ctx.fillRect(3, 3, 4, h - 6);
-    ctx.fillStyle = hexCss(COLORS.WOOD_DARK);
-    ctx.fillRect(3, h - 7, w - 6, 4);
-    ctx.fillRect(w - 7, 3, 4, h - 6);
-    // Inner frame & 4 vertical center plank lines
-    ctx.fillRect(8, 8, w - 16, 3);
-    ctx.fillRect(8, h - 11, w - 16, 3);
-    const plankXs = [15, 23, 32, 40];
-    for (const px of plankXs) {
-      ctx.fillRect(px, 11, 3, h - 22);
+    ctx.fillStyle = shade(hexCss(COLORS.WOOD_DARK), -0.25);
+    ctx.fillRect(3, h - 8, w - 6, 5);
+    ctx.fillRect(w - 8, 3, 5, h - 6);
+    ctx.fillStyle = shade(hexCss(COLORS.WOOD_DARK), -0.4);
+    ctx.fillRect(6, 7, w - 12, 2);
+    ctx.fillRect(6, h - 9, w - 12, 2);
+
+    // Corner bolts catch the light.
+    ctx.fillStyle = '#120d0a';
+    for (const [bx, by] of [
+      [8, 8],
+      [w - 12, 8],
+      [8, h - 12],
+      [w - 12, h - 12],
+    ]) {
+      ctx.fillRect(bx, by, 4, 4);
+      ctx.fillStyle = hexCss(COLORS.WOOD_LIGHT);
+      ctx.fillRect(bx, by, 2, 2);
+      ctx.fillStyle = '#120d0a';
     }
+    sunsetRim(ctx, w);
   });
 
-  // Ice Block (58x58, translucent frosted sky-blue)
+  // Ice Block (58x58, frosted glass with a bright top edge)
   makeCanvas(scene, 'block_ice', BLOCK_SIZE, BLOCK_SIZE, (ctx, w, h) => {
-    ctx.fillStyle = '#000000';
+    ctx.fillStyle = '#06080c';
     ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = hexCss(COLORS.ICE_BASE);
-    ctx.globalAlpha = 0.88;
+    const ice = ctx.createLinearGradient(0, 3, w * 0.4, h);
+    ice.addColorStop(0, hexCss(COLORS.ICE_LIGHT));
+    ice.addColorStop(0.5, hexCss(COLORS.ICE_BASE));
+    ice.addColorStop(1, hexCss(COLORS.ICE_DARK));
+    ctx.fillStyle = ice;
+    ctx.globalAlpha = 0.92;
     ctx.fillRect(3, 3, w - 6, h - 6);
     ctx.globalAlpha = 1;
     // Frosted top highlight & diagonal sheen
@@ -207,29 +274,63 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     ctx.fillRect(w - 7, 3, 4, h - 6);
   });
 
-  // Snow Block (58x58, pale white subsurface snow grid)
+  // Snow Block (58x58): bright packed snow with blue shadow pockets.
   makeCanvas(scene, 'block_snow', BLOCK_SIZE, BLOCK_SIZE, (ctx, w, h) => {
-    drawOutlinedRect(ctx, 0, 0, w, h, hexCss(COLORS.SNOW_BASE), 3);
-    ctx.fillStyle = hexCss(COLORS.SNOW_LIGHT);
-    ctx.fillRect(3, 3, w - 6, 5);
-    ctx.fillStyle = hexCss(COLORS.SNOW_DARK);
-    ctx.fillRect(3, h - 8, w - 6, 5);
-    ctx.fillRect(14, 18, 6, 4);
-    ctx.fillRect(34, 28, 8, 4);
-    ctx.fillRect(20, 40, 7, 4);
-  });
-
-  // Stone Block (58x58, cool grey beveled square)
-  makeCanvas(scene, 'block_stone', BLOCK_SIZE, BLOCK_SIZE, (ctx, w, h) => {
-    drawOutlinedRect(ctx, 0, 0, w, h, hexCss(COLORS.STONE_BASE), 3);
-    ctx.fillStyle = hexCss(COLORS.STONE_LIGHT);
-    ctx.fillRect(3, 3, w - 6, 5);
-    ctx.fillRect(3, 3, 5, h - 6);
-    ctx.fillStyle = hexCss(COLORS.STONE_DARK);
+    ctx.fillStyle = '#0a0d14';
+    ctx.fillRect(0, 0, w, h);
+    const snow = ctx.createLinearGradient(0, 3, w * 0.35, h);
+    snow.addColorStop(0, '#ffffff');
+    snow.addColorStop(0.55, hexCss(COLORS.SNOW_BASE));
+    snow.addColorStop(1, hexCss(COLORS.SNOW_DARK));
+    ctx.fillStyle = snow;
+    ctx.fillRect(3, 3, w - 6, h - 6);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(3, 3, w - 6, 4);
+    ctx.fillStyle = shade(hexCss(COLORS.SNOW_DARK), -0.18);
     ctx.fillRect(3, h - 8, w - 6, 5);
     ctx.fillRect(w - 8, 3, 5, h - 6);
-    ctx.fillRect(12, 14, 10, 4);
-    ctx.fillRect(34, 38, 12, 4);
+    // Shadow pockets + sparkles.
+    ctx.fillStyle = shade(hexCss(COLORS.SNOW_DARK), -0.05);
+    ctx.fillRect(13, 19, 8, 5);
+    ctx.fillRect(32, 30, 10, 5);
+    ctx.fillRect(19, 41, 9, 5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(15, 21, 3, 2);
+    ctx.fillRect(34, 32, 4, 2);
+    ctx.fillRect(21, 43, 3, 2);
+    sunsetRim(ctx, w);
+  });
+
+  // Stone Block (58x58): cool grey, top-lit, chipped.
+  makeCanvas(scene, 'block_stone', BLOCK_SIZE, BLOCK_SIZE, (ctx, w, h) => {
+    const base = hexCss(COLORS.STONE_BASE);
+    ctx.fillStyle = '#06070a';
+    ctx.fillRect(0, 0, w, h);
+    const fill = ctx.createLinearGradient(0, 3, w * 0.5, h);
+    fill.addColorStop(0, hexCss(COLORS.STONE_LIGHT));
+    fill.addColorStop(0.6, base);
+    fill.addColorStop(1, hexCss(COLORS.STONE_DARK));
+    ctx.fillStyle = fill;
+    ctx.fillRect(3, 3, w - 6, h - 6);
+
+    ctx.fillStyle = hexCss(COLORS.STONE_LIGHT);
+    ctx.fillRect(3, 3, w - 6, 3);
+    ctx.fillRect(3, 3, 3, h - 6);
+    ctx.fillStyle = shade(hexCss(COLORS.STONE_DARK), -0.4);
+    ctx.fillRect(3, h - 7, w - 6, 4);
+    ctx.fillRect(w - 7, 3, 4, h - 6);
+
+    // Chips and speckles.
+    ctx.fillStyle = shade(hexCss(COLORS.STONE_DARK), -0.2);
+    ctx.fillRect(11, 13, 11, 3);
+    ctx.fillRect(33, 21, 9, 3);
+    ctx.fillRect(19, 33, 13, 3);
+    ctx.fillRect(37, 41, 10, 3);
+    ctx.fillStyle = hexCss(COLORS.STONE_LIGHT);
+    ctx.fillRect(13, 16, 6, 2);
+    ctx.fillRect(35, 24, 5, 2);
+    ctx.fillRect(21, 36, 8, 2);
+    sunsetRim(ctx, w);
   });
 
   // Damaged Stone Block (58x58, charcoal dark-grey with crack lines)
@@ -588,27 +689,52 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     ctx.fill();
   });
 
+  // Rounds in flight, drawn on the same hand-placed pixel grid as the guns:
+  // a dark tail, a saturated body and a white-hot nose.
   makeCanvas(scene, 'proj_handgun', 16, 12, (ctx) => {
-    ctx.fillStyle = '#2ff2ff';
-    ctx.fillRect(0, 0, 16, 12);
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(2, 2, 12, 8);
-    ctx.fillStyle = '#32383d';
-    ctx.fillRect(4, 4, 8, 4);
+    drawPixelSprite(
+      ctx,
+      [
+        '..tbbbc.',
+        '.tbbbbcc',
+        'tbbbbcca',
+        'tbbbbcca',
+        '.tbbbbcc',
+        '..tbbbc.',
+      ],
+      { t: '#1d7f93', b: '#4fdcef', c: '#d9fbff', a: '#ffffff' },
+      2
+    );
   });
 
   makeCanvas(scene, 'proj_sniper', 26, 8, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, 26, 8);
-    ctx.fillStyle = '#ffe94d';
-    ctx.fillRect(2, 2, 22, 4);
+    drawPixelSprite(
+      ctx,
+      [
+        '..tbbbbbbcc..',
+        '.tbbbbbbbccca',
+        '.tbbbbbbbccca',
+        '..tbbbbbbcc..',
+      ],
+      { t: '#8a6414', b: '#ffd93a', c: '#fff3a6', a: '#ffffff' },
+      2
+    );
   });
 
   makeCanvas(scene, 'proj_smg', 12, 7, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, 12, 7);
-    ctx.fillStyle = '#ffe442';
-    ctx.fillRect(2, 2, 8, 3);
+    drawPixelSprite(
+      ctx,
+      [
+        '....tbbbb...',
+        '..ttbbbbcc..',
+        '.tbbbbbbccca',
+        '.tbbbbbbccca',
+        '..ttbbbbcc..',
+        '....tbbbb...',
+      ],
+      { t: '#8a6414', b: '#ffc63a', c: '#ffeaa6', a: '#ffffff' },
+      1
+    );
   });
 
   // Rocket round: a rocket. Banded body, red nose cone, swept fins and a lit

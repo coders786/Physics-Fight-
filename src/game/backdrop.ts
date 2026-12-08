@@ -1,7 +1,21 @@
 import Phaser from 'phaser';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH, GROUND_HEIGHT } from './constants';
 
-const SKYLINE_BUILDINGS = [
+/**
+ * 32-bit arcade dusk: a burning horizon, a big setting sun, two layers of city
+ * silhouette with lit windows, and a grass/dirt cut-away underneath.
+ *
+ * Every layer is deterministic (hash-based) so the skyline, stars and windows
+ * never shimmer between re-layouts.
+ */
+
+interface Building {
+  x: number;
+  w: number;
+  h: number;
+}
+
+const SKYLINE_BUILDINGS: Building[] = [
   { x: 0, w: 96, h: 255 },
   { x: 96, w: 72, h: 175 },
   { x: 168, w: 118, h: 310 },
@@ -15,6 +29,12 @@ const SKYLINE_BUILDINGS = [
   { x: 1060, w: 122, h: 295 },
   { x: 1182, w: 94, h: 235 },
 ];
+
+/** Deterministic 0..1 noise for a given integer lattice point. */
+function hash01(n: number): number {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+}
 
 /** Visible world-space rectangle for the current camera zoom / canvas size. */
 export interface WorldViewRect {
@@ -87,123 +107,197 @@ export interface ViewportBackdrop {
   destroy: () => void;
 }
 
-/**
- * Paints the area outside the 1280x720 stage so any window shape looks
- * deliberate: sky + tiled skyline always, then either continuous earth strata
- * (grounded arenas) or a full-height void gradient (abyss arenas), plus an
- * optional foreground fog that swallows falling fighters.
- */
+/** Where the sun sits, in world space. */
+const SUN = { x: GAME_WIDTH * 0.73, y: GAME_HEIGHT - 264, r: 88 };
+
 export function createViewportBackdrop(
   scene: Phaser.Scene,
   opts: ViewportBackdropOptions
 ): ViewportBackdrop {
   const back = scene.add.graphics().setDepth(-1000);
-  const front = opts.mode === 'abyss' && opts.foregroundVoid !== false
-    ? scene.add.graphics().setDepth(380)
-    : undefined;
+  // Soft dark corners: cheap, and it sells the depth of an arcade cabinet.
+  const vignette = scene.add.graphics().setDepth(390);
+  const front =
+    opts.mode === 'abyss' && opts.foregroundVoid !== false
+      ? scene.add.graphics().setDepth(380)
+      : undefined;
   const groundTop = opts.groundTop ?? GAME_HEIGHT - GROUND_HEIGHT;
   const voidTop = opts.voidTop ?? GAME_HEIGHT - 70;
 
   const relayout = () => {
     const view = getWorldView(scene);
-    const { left, right, top, bottom, width, height } = view;
+    const { left, right, top, bottom, width } = view;
+    // In a pit arena the city has to stop where the void starts, otherwise
+    // lit windows end up floating in the darkness below the stage.
+    const horizon =
+      opts.mode === 'grounded' ? groundTop : Math.min(GAME_HEIGHT - 60, voidTop);
 
     back.clear();
 
-    // 1. Sky across the whole viewport. Tall/narrow windows expose a lot of
-    // sky above the stage, so darken it towards the zenith instead of leaving
-    // a flat teal wall.
-    back.fillStyle(COLORS.SKY, 1);
-    back.fillRect(left, top, width, height);
-    if (top < -40) {
-      const zenith = Math.min(top, -40);
-      back.fillGradientStyle(COLORS.SKY, COLORS.SKY, 0x2c726d, 0x2c726d, 1, 1, 0, 0);
-      back.fillRect(left, zenith, width, Math.max(0, -40 - zenith));
+    // --- sky -----------------------------------------------------------------
+    // Deep space at the zenith, violet through the middle, burning at the
+    // horizon. Drawn as three bands so any window shape still gets a gradient.
+    const skyBottom = opts.mode === 'grounded' ? horizon : GAME_HEIGHT;
+    const skyTop = Math.min(top, 0);
+    const skyH = Math.max(1, skyBottom - skyTop);
+    const b1 = skyTop + skyH * 0.34;
+    const b2 = skyTop + skyH * 0.68;
+
+    back.fillGradientStyle(COLORS.SKY_TOP, COLORS.SKY_TOP, COLORS.SKY_MID, COLORS.SKY_MID, 1, 1, 1, 1);
+    back.fillRect(left, skyTop, width, b1 - skyTop);
+    back.fillGradientStyle(COLORS.SKY_MID, COLORS.SKY_MID, COLORS.SKY_WARM, COLORS.SKY_WARM, 1, 1, 1, 1);
+    back.fillRect(left, b1, width, b2 - b1);
+    back.fillGradientStyle(COLORS.SKY_WARM, COLORS.SKY_WARM, COLORS.SKY_HORIZON, COLORS.SKY_HORIZON, 1, 1, 1, 1);
+    back.fillRect(left, b2, width, skyBottom - b2);
+
+    // Stars, denser towards the zenith.
+    for (let i = 0; i < 190; i++) {
+      const sx = left + hash01(i * 3.1) * width;
+      const sy = skyTop + hash01(i * 7.7 + 5) * (b2 - skyTop) * 0.95;
+      const twinkle = hash01(i * 1.7 + 11);
+      if (twinkle < 0.45) continue;
+      back.fillStyle(twinkle > 0.9 ? 0xffffff : 0xbfd4ff, 0.35 + twinkle * 0.55);
+      const size = twinkle > 0.94 ? 3 : 2;
+      back.fillRect(sx, sy, size, size);
     }
 
-    // 2. Repeating skyline silhouette (the 1280-wide pattern tiles seamlessly)
-    back.fillStyle(COLORS.SKYLINE, 1);
-    const pattern = GAME_WIDTH;
-    const firstTile = Math.floor(left / pattern) - 1;
-    const lastTile = Math.ceil(right / pattern) + 1;
-    for (let tile = firstTile; tile <= lastTile; tile++) {
-      const offset = tile * pattern;
-      for (const b of SKYLINE_BUILDINGS) {
-        const bx = offset + b.x;
-        if (bx + b.w < left || bx > right) continue;
-        back.fillRect(bx, GAME_HEIGHT - b.h, b.w, b.h);
-      }
+    // --- the sun --------------------------------------------------------------
+    // Glow rings first, then the disc, then the classic banded sunset cut-outs.
+    const sunVisible = SUN.y + SUN.r > skyTop && SUN.y - SUN.r < skyBottom;
+    if (sunVisible) {
+      back.fillStyle(COLORS.SUN_GLOW, 0.1);
+      back.fillCircle(SUN.x, SUN.y, SUN.r * 1.55);
+      back.fillStyle(COLORS.SUN_GLOW, 0.14);
+      back.fillCircle(SUN.x, SUN.y, SUN.r * 1.2);
+      back.fillStyle(COLORS.SUN_CORE, 1);
+      back.fillCircle(SUN.x, SUN.y, SUN.r);
+      back.fillStyle(COLORS.SUN_MID, 1);
+      back.fillCircle(SUN.x, SUN.y + SUN.r * 0.34, SUN.r * 0.94);
     }
+
+    // --- skyline --------------------------------------------------------------
+    // Far layer: blue-violet haze. Near layer: near-black with lit windows.
+    const drawSkyline = (color: number, heightScale: number, yOffset: number, visible: boolean) => {
+      back.fillStyle(color, 1);
+      // Windows stay in the sky band: below this the arena's own platforms and
+      // crates take over, and stray lit windows there read as noise.
+      const windowBottom = Math.min(horizon - 12, GAME_HEIGHT - 200);
+      const pattern = GAME_WIDTH;
+      const firstTile = Math.floor(left / pattern) - 1;
+      const lastTile = Math.ceil(right / pattern) + 1;
+      for (let tile = firstTile; tile <= lastTile; tile++) {
+        const offset = tile * pattern;
+        for (const b of SKYLINE_BUILDINGS) {
+          const bx = offset + b.x;
+          if (bx + b.w < left || bx > right) continue;
+          const bh = Math.round(b.h * heightScale);
+          const by = horizon + yOffset - bh;
+          back.fillRect(bx, by, b.w, bh + Math.abs(yOffset) + 6);
+          if (!visible) continue;
+          // Lit windows on the near layer.
+          for (let wy = by + 12; wy < windowBottom; wy += 18) {
+            for (let wx = bx + 8; wx < bx + b.w - 10; wx += 14) {
+              const n = hash01(wx * 0.37 + wy * 1.11 + tile * 5.7);
+              if (n < 0.55) continue;
+              back.fillStyle(n > 0.9 ? COLORS.WINDOW_BRIGHT : COLORS.WINDOW, n > 0.9 ? 0.95 : 0.7);
+              back.fillRect(wx, wy, 6, 8);
+              back.fillStyle(color, 1);
+            }
+          }
+        }
+      }
+    };
+    drawSkyline(COLORS.CITY_FAR, 1.22, 26, false);
+    drawSkyline(COLORS.CITY_NEAR, 1, 0, true);
+
+    // Haze band where the city meets the sun, so the skyline sits *in* the light.
+    back.fillStyle(COLORS.SKY_HORIZON, 0.22);
+    back.fillRect(left, horizon - 120, width, 120);
 
     if (opts.mode === 'grounded') {
-      // 3a. Continuous earth strata so the floor never ends at the arena edge
+      // --- earth cut-away ------------------------------------------------------
       const strata: Array<{ y: number; h: number; color: number }> = [
-        { y: groundTop, h: 4, color: COLORS.GRASS_TOP },
-        { y: groundTop + 4, h: 3, color: COLORS.GRASS_SHADOW },
-        { y: groundTop + 7, h: 14, color: COLORS.DIRT_BASE },
-        { y: groundTop + 21, h: GROUND_HEIGHT - 21, color: COLORS.BEDROCK_BASE },
+        { y: groundTop, h: 6, color: COLORS.GRASS_TOP },
+        { y: groundTop + 6, h: 4, color: COLORS.GRASS_SHADOW },
+        { y: groundTop + 10, h: 16, color: COLORS.DIRT_BASE },
+        { y: groundTop + 26, h: GROUND_HEIGHT - 26, color: COLORS.BEDROCK_BASE },
       ];
       for (const band of strata) {
         back.fillStyle(band.color, 1);
         back.fillRect(left, band.y, width, band.h);
       }
-      // Underground fades into depth instead of ending in a flat black band.
-      // The visible soil is a fixed slab depth so a very tall window sees the
-      // plateau drop into darkness rather than an enormous grey wall of earth.
+      // Grass highlight + tufts.
+      back.fillStyle(COLORS.GRASS_HIGHLIGHT, 1);
+      back.fillRect(left, groundTop, width, 3);
+      for (let gx = Math.floor(left / 16) * 16; gx < right; gx += 16) {
+        const n = hash01(gx * 0.11);
+        if (n < 0.55) continue;
+        back.fillStyle(COLORS.GRASS_HIGHLIGHT, 0.9);
+        back.fillRect(gx + 3, groundTop - 2, 2, 2);
+        back.fillStyle(COLORS.GRASS_SHADOW, 1);
+        back.fillRect(gx + 9, groundTop + 6, 3, 2);
+      }
+
       const rockTop = groundTop + GROUND_HEIGHT;
-      // The cut-away keeps going all the way down the viewport (portrait phones
-      // and tall windows expose a lot of it) and fades from earth to deep rock
-      // instead of ending in a flat black band.
       if (bottom > rockTop) {
-        const bandBottom = bottom;
         back.fillGradientStyle(
           COLORS.BEDROCK_BASE,
           COLORS.BEDROCK_BASE,
-          0x07090b,
-          0x07090b,
+          0x07070e,
+          0x07070e,
           1,
           1,
           1,
           1
         );
-        back.fillRect(left, rockTop, width, bandBottom - rockTop);
+        back.fillRect(left, rockTop, width, bottom - rockTop);
 
-        // Deterministic rock speckles so the cut-away reads as earth, not void.
-        const rockH = bandBottom - rockTop;
+        const rockH = bottom - rockTop;
         for (let gx = Math.floor(left / 22) * 22; gx < right; gx += 22) {
           const seed = Math.abs((gx * 2654435761) % 97);
           const depth = rockTop + 8 + (seed % Math.max(1, Math.floor(rockH - 14)));
           const wide = 6 + (seed % 9);
-          back.fillStyle(seed % 3 === 0 ? 0x23262b : 0x181b1f, 0.85);
+          back.fillStyle(seed % 3 === 0 ? COLORS.BEDROCK_LIGHT : COLORS.BEDROCK_DARK, 0.85);
           back.fillRect(gx + (seed % 7), depth, wide, 3 + (seed % 4));
         }
-        // Faint horizontal bedding lines
-        back.fillStyle(0x0a0c0e, 0.6);
-        for (let ly = rockTop + 22; ly < bandBottom; ly += 34) {
+        back.fillStyle(0x07070e, 0.55);
+        for (let ly = rockTop + 22; ly < bottom; ly += 34) {
           back.fillRect(left, ly, width, 2);
         }
       }
     } else {
-      // 3b. Pit: the sky must stop at the arena's lower edge, otherwise the
-      // abyss reads as extra floor. Darkness ramps fast and goes solid.
+      // --- pit ---------------------------------------------------------------
       const fadeTop = Math.min(GAME_HEIGHT - 60, voidTop);
       const solidTop = GAME_HEIGHT + 150;
       const voidBottom = Math.max(bottom, solidTop) + 4;
-      back.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0.6, 0.6, 1, 1);
+      back.fillGradientStyle(0x120a22, 0x120a22, 0x030308, 0x030308, 0.85, 0.85, 1, 1);
       back.fillRect(left, fadeTop, width, Math.max(8, solidTop - fadeTop));
-      back.fillStyle(0x030606, 1);
+      back.fillStyle(0x030308, 1);
       back.fillRect(left, solidTop, width, Math.max(0, voidBottom - solidTop));
-      // Thin lip so the drop has an edge instead of a gradient smear.
-      back.fillStyle(0x0d1a18, 1);
+      back.fillStyle(COLORS.SKY_HORIZON, 0.5);
       back.fillRect(left, fadeTop, width, 3);
     }
 
+    // --- vignette -------------------------------------------------------------
+    vignette.clear();
+    const vTop = view.top + view.height * 0.2;
+    const vBot = view.bottom - view.height * 0.22;
+    vignette.fillGradientStyle(0x05040a, 0x05040a, 0x05040a, 0x05040a, 0.5, 0.5, 0, 0);
+    vignette.fillRect(left, view.top, width, vTop - view.top);
+    vignette.fillGradientStyle(0x05040a, 0x05040a, 0x05040a, 0x05040a, 0, 0, 0.55, 0.55);
+    vignette.fillRect(left, vBot, width, view.bottom - vBot);
+    const vLeft = left + view.width * 0.12;
+    const vRight = right - view.width * 0.12;
+    vignette.fillGradientStyle(0x05040a, 0x05040a, 0x05040a, 0x05040a, 0.45, 0, 0.45, 0);
+    vignette.fillRect(left, view.top, vLeft - left, view.height);
+    vignette.fillGradientStyle(0x05040a, 0x05040a, 0x05040a, 0x05040a, 0, 0.45, 0, 0.45);
+    vignette.fillRect(vRight, view.top, right - vRight, view.height);
+
     if (front) {
       front.clear();
-      // Foreground fog: fighters fall behind this and vanish into the pit.
       const fogTop = GAME_HEIGHT - 8;
       const fogBottom = Math.max(bottom + 40, GAME_HEIGHT + 120);
-      front.fillGradientStyle(0x030606, 0x030606, 0x030606, 0x030606, 0, 0, 0.85, 0.85);
+      front.fillGradientStyle(0x030308, 0x030308, 0x030308, 0x030308, 0, 0, 0.9, 0.9);
       front.fillRect(left, fogTop, width, fogBottom - fogTop);
     }
   };
@@ -213,37 +307,12 @@ export function createViewportBackdrop(
   const destroy = () => {
     scene.scale.off('resize', relayout);
     back.destroy();
+    vignette.destroy();
     front?.destroy();
   };
   scene.events.once(Phaser.Scenes.Events.SHUTDOWN, destroy);
 
   return { relayout, destroy };
-}
-
-export function drawArenaBackdrop(scene: Phaser.Scene, depth = -100): Phaser.GameObjects.Container {
-  const container = scene.add.container(0, 0).setDepth(depth);
-  const texKey = 'arena_backdrop_cached';
-  if (!scene.textures.exists(texKey)) {
-    const tex = scene.textures.createCanvas(texKey, GAME_WIDTH, GAME_HEIGHT);
-    if (tex) {
-      const ctx = tex.getContext();
-      ctx.fillStyle = COLORS.SKY_HEX;
-      ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
-
-      ctx.fillStyle = `#${COLORS.SKYLINE.toString(16).padStart(6, '0')}`;
-      for (const b of SKYLINE_BUILDINGS) {
-        ctx.fillRect(b.x, GAME_HEIGHT - b.h, b.w, b.h);
-      }
-      tex.refresh();
-    }
-  }
-
-  // The margin area is covered by `createViewportBackdrop`, so this only draws
-  // the authored 1280x720 stage itself.
-  const mainImg = scene.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, texKey);
-
-  container.add([mainImg]);
-  return container;
 }
 
 export function createPixelText(

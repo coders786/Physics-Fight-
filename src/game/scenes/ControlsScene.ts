@@ -4,7 +4,6 @@ import {
   createPixelText,
   createReturnButton,
   createViewportBackdrop,
-  drawArenaBackdrop,
   fitWorldCamera,
 } from '../backdrop';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../constants';
@@ -30,7 +29,6 @@ export class ControlsScene extends Phaser.Scene {
     ensureGameTextures(this);
     fitWorldCamera(this);
     createViewportBackdrop(this, { mode: 'grounded' });
-    drawArenaBackdrop(this, -100);
     playShutterReveal(this, data);
     this.bgCrates = [];
     this.spawnTimer = 0;
