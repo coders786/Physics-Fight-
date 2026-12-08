@@ -1,6 +1,13 @@
 import Phaser from 'phaser';
 import { sound } from '../audio';
-import { createPixelText, createReturnButton, drawArenaBackdrop, fitWorldCamera } from '../backdrop';
+import {
+  createPixelText,
+  createReturnButton,
+  createViewportBackdrop,
+  drawArenaBackdrop,
+  fitWorldCamera,
+  getWorldView,
+} from '../backdrop';
 import {
   BLOCK_SIZE,
   BlockMaterial,
@@ -219,6 +226,22 @@ export class ArenaScene extends Phaser.Scene {
   private lastDatasetKey = '';
   private p1ScoreText!: Phaser.GameObjects.Text;
   private p2ScoreText!: Phaser.GameObjects.Text;
+  private badgeContainer?: Phaser.GameObjects.Container;
+  /** HUD layout in world units, derived from the visible viewport each resize. */
+  private ui = {
+    left: 0,
+    top: 0,
+    right: GAME_WIDTH,
+    bottom: GAME_HEIGHT,
+    width: GAME_WIDTH,
+    height: GAME_HEIGHT,
+    margin: 16,
+    barW: Math.round(GAME_WIDTH * 0.255),
+    hpH: 26,
+    energyH: 14,
+    pad: 6,
+    scale: 1,
+  };
   private pickupSpawnMs = 4500;
   private roundEnded = false;
   private hitstopMs = 0;
@@ -302,7 +325,7 @@ export class ArenaScene extends Phaser.Scene {
 
     // Deterministic fixed-timestep Matter world setup (90 Hz native simulation)
     this.matter.world.autoUpdate = false;
-    this.matter.world.setGravity(0, 1.55);
+    this.matter.world.setGravity(0, 1.9);
     this.catTerrain = this.matter.world.nextCategory();
     this.catP1 = this.matter.world.nextCategory();
     this.catP2 = this.matter.world.nextCategory();
@@ -438,15 +461,20 @@ export class ArenaScene extends Phaser.Scene {
         }
       }
 
-      this.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT + 1200, GAME_WIDTH + 4800, 2400, COLORS.BEDROCK_BASE).setDepth(4);
-      this.add.rectangle(-1200, groundY + GROUND_HEIGHT / 2, 2400, GROUND_HEIGHT, COLORS.BEDROCK_BASE).setDepth(4);
-      this.add.rectangle(GAME_WIDTH + 1200, groundY + GROUND_HEIGHT / 2, 2400, GROUND_HEIGHT, COLORS.BEDROCK_BASE).setDepth(4);
       this.add.image(GAME_WIDTH / 2, groundY + GROUND_HEIGHT / 2, groundTexKey).setDepth(4);
+      // Everything below the arena (and beside it) is painted by the viewport
+      // backdrop so the floor reads as continuous at any window size.
+      createViewportBackdrop(this, {
+        mode: 'grounded',
+        groundTop: groundY,
+      });
     } else {
-      // Abyss Arena: No bottom ground body; bottom void hazard gradient
-      const abyssGfx = this.add.graphics().setDepth(-5);
-      abyssGfx.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0, 0, 0.9, 0.9);
-      abyssGfx.fillRect(0, GAME_HEIGHT - 70, GAME_WIDTH, 70);
+      // Abyss arena: no ground body, so the whole area under the arena is void.
+      createViewportBackdrop(this, {
+        mode: 'abyss',
+        voidTop: GAME_HEIGHT - 70,
+        foregroundVoid: true,
+      });
     }
 
     this.initPools();
@@ -830,17 +858,61 @@ export class ArenaScene extends Phaser.Scene {
     };
   }
 
+  /**
+   * Recomputes the HUD layout from the visible viewport.
+   *
+   * The stage is letterboxed ("contain"), so on wide/tall windows the viewport is
+   * larger than 1280x720. HUD elements are anchored to the *visible* corners and
+   * sized as a fraction of the viewport, so nothing floats in the middle of the
+   * screen and everything scales with the window.
+   */
+  private layoutUi(): void {
+    const view = getWorldView(this);
+    const scale = Phaser.Math.Clamp(view.width / GAME_WIDTH, 0.85, 1.6);
+    const margin = 16 * scale;
+    const pad = Math.round(6 * scale);
+    const barW = Phaser.Math.Clamp(Math.round(view.width * 0.235), 260, 640);
+    const unit = barW / (GAME_WIDTH * 0.255);
+    this.ui = {
+      left: view.left,
+      top: view.top,
+      right: view.right,
+      bottom: view.bottom,
+      width: view.width,
+      height: view.height,
+      margin,
+      barW,
+      hpH: Math.round(26 * unit),
+      energyH: Math.round(14 * unit),
+      pad,
+      scale,
+    };
+
+    if (this.p1ScoreText) {
+      const stackW = barW + pad * 2;
+      this.p1ScoreText.setScale(unit).setPosition(this.ui.left + margin + stackW + 74 * unit, this.ui.top + margin + 12 * unit);
+      this.p2ScoreText.setScale(unit).setPosition(this.ui.right - margin - stackW - 74 * unit, this.ui.top + margin + 12 * unit);
+    }
+    if (this.badgeContainer) {
+      this.badgeContainer.setPosition(view.left + view.width / 2, view.top + 72 * scale);
+      this.badgeContainer.setScale(scale);
+    }
+    // Force a repaint with the new geometry.
+    this.lastHudKey = '';
+    this.drawHudIfDirty();
+  }
+
   private setupHud(): void {
     this.hudGfx = this.add.graphics().setDepth(400);
 
-    this.p1ScoreText = createPixelText(this, 422, 42, String(this.p1Score), {
+    this.p1ScoreText = createPixelText(this, 0, 0, String(this.p1Score), {
       fontSize: 62,
       color: COLORS.P1_SCORE_HEX,
       shadowOffset: 4,
       strokeThickness: 7,
     }).setDepth(401);
 
-    this.p2ScoreText = createPixelText(this, GAME_WIDTH - 422, 42, String(this.p2Score), {
+    this.p2ScoreText = createPixelText(this, 0, 0, String(this.p2Score), {
       fontSize: 62,
       color: COLORS.P2_SCORE_HEX,
       shadowOffset: 4,
@@ -851,8 +923,8 @@ export class ArenaScene extends Phaser.Scene {
     const isGrounded = this.blueprint.hasGroundFloor;
     const badgeColor = isGrounded ? COLORS.GRASS_TOP : COLORS.BURN_ORANGE;
     const badgeColorHex = isGrounded ? '#59B52A' : '#FF7B1C';
-    const badgeTitle = isGrounded ? '[ GROUNDED ARENA ]' : '[ NO GROUND · ABYSS ]';
-    const badgeSubtitle = isGrounded ? 'SOLID BEDROCK PLATFORM' : 'BOTTOM VOID · FALLING IS FATAL';
+    const badgeTitle = isGrounded ? '[ GROUNDED ARENA ]' : '[ NO GROUND \u00b7 ABYSS ]';
+    const badgeSubtitle = isGrounded ? 'SOLID BEDROCK PLATFORM' : 'BOTTOM VOID \u00b7 FALLING IS FATAL';
 
     const badgeContainer = this.add.container(GAME_WIDTH / 2, 72).setDepth(410);
     const badgeBg = this.add.graphics();
@@ -874,6 +946,7 @@ export class ArenaScene extends Phaser.Scene {
     }).setOrigin(0.5);
 
     badgeContainer.add([badgeBg, titleText, subText]);
+    this.badgeContainer = badgeContainer;
 
     this.tweens.add({
       targets: badgeContainer,
@@ -882,9 +955,19 @@ export class ArenaScene extends Phaser.Scene {
       duration: 500,
       ease: 'Power2',
       onComplete: () => {
+        if (this.badgeContainer === badgeContainer) this.badgeContainer = undefined;
         badgeContainer.destroy();
       },
     });
+
+    // Keep the HUD glued to the viewport when the window changes shape.
+    const onResize = () => this.layoutUi();
+    this.scale.on('resize', onResize);
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      this.scale.off('resize', onResize);
+    });
+
+    this.layoutUi();
   }
 
   private setupInput(): void {
@@ -1093,7 +1176,7 @@ export class ArenaScene extends Phaser.Scene {
         const len = Math.hypot(dx, dy) || 1;
         this.applyHitToFighter(
           this.p2,
-          12,
+          0,
           (dx / len) * 0.058,
           (dy / len) * 0.032 - 0.015
         );
@@ -1122,7 +1205,7 @@ export class ArenaScene extends Phaser.Scene {
         const len = Math.hypot(dx, dy) || 1;
         this.applyHitToFighter(
           this.p1,
-          12,
+          0,
           (dx / len) * 0.058,
           (dy / len) * 0.032 - 0.015
         );
@@ -1254,9 +1337,12 @@ export class ArenaScene extends Phaser.Scene {
         const impact = computeCollisionImpact(relSpeed60, blockBody.mass, fighterBody.mass);
         const nx = relVx60 / relSpeed60;
         const ny = relVy60 / relSpeed60;
+        // Physics-only damage rule: whole blocks just shove fighters around.
+        // Only a block that is already cracked (damage-prone) actually cuts HP.
+        const chip = tb.damaged ? Math.round(impact.damage * 0.5) : 0;
         this.applyHitToFighter(
           f,
-          impact.damage,
+          chip,
           nx * impact.impulseScale,
           (ny - 0.12) * impact.impulseScale * 0.75
         );
@@ -1452,11 +1538,13 @@ export class ArenaScene extends Phaser.Scene {
   ): void {
     if (fighter.dead) return;
     const rawMag = Math.hypot(impulseX, impulseY);
-    const { damage, knockback } = computeDamageAndKnockback(
+    const { damage: rawDamage, knockback } = computeDamageAndKnockback(
       baseDamage,
       rawMag,
       fighter.shieldMs > 0
     );
+    // `baseDamage === 0` is a pure shove (terrain, body checks): never chip HP.
+    const damage = baseDamage > 0 ? rawDamage : 0;
     const weightResist = 1 / Math.pow(WEAPON_SPECS[fighter.weaponId].weight, 0.7);
     const scale = (rawMag > 0 ? knockback / rawMag : 1) * weightResist;
 
@@ -3282,7 +3370,7 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   private drawHudIfDirty(): void {
-    const barW = Math.round(GAME_WIDTH * 0.255);
+    const barW = this.ui.barW;
     const p1HpW = this.p1.dead ? 0 : Math.round((barW * Math.max(0, this.p1.hp)) / PLAYER_MAX_HP);
     const p2HpW = this.p2.dead ? 0 : Math.round((barW * Math.max(0, this.p2.hp)) / PLAYER_MAX_HP);
     const p1GhostW = this.p1.dead
@@ -3314,22 +3402,11 @@ export class ArenaScene extends Phaser.Scene {
     this.lastHudKey = key;
 
     this.hudGfx.clear();
-    const hpH = 26;
-    const energyH = 14;
-    const framePad = 6;
-    const margin = 16;
+    const { left, top, right, margin, hpH, energyH, pad, barW: uiBarW } = this.ui;
+    const stackW = uiBarW + pad * 2;
 
-    this.drawFighterHudStack(this.p1, margin, margin, barW, hpH, energyH, framePad, false);
-    this.drawFighterHudStack(
-      this.p2,
-      GAME_WIDTH - margin - barW - framePad * 2,
-      margin,
-      barW,
-      hpH,
-      energyH,
-      framePad,
-      true
-    );
+    this.drawFighterHudStack(this.p1, left + margin, top + margin, uiBarW, hpH, energyH, pad, false);
+    this.drawFighterHudStack(this.p2, right - margin - stackW, top + margin, uiBarW, hpH, energyH, pad, true);
   }
 
   private drawFighterHudStack(

@@ -217,6 +217,84 @@ if (scenario === 'run') {
   await shot('a-push');
   rows = await step(300, { right: true });
   await shot('b-pushed');
+} else if (scenario === 'damage') {
+  // Damage-source audit: weapons cut HP, physics contacts only shove.
+  // NOTE: scenario durations below are milliseconds (the step() helper converts).
+  const hp0 = await page.evaluate(() => ({ p1: window.__ff.p1.hp, p2: window.__ff.p2.hp }));
+
+  // 1. Handgun shot at range (weapon damage must still work)
+  await page.evaluate(() => {
+    const s = window.__ff;
+    s.matter.body.setPosition(s.p2.body, {
+      x: s.p1.body.position.x + 230,
+      y: s.p1.body.position.y,
+    });
+    s.matter.body.setVelocity(s.p2.body, { x: 0, y: 0 });
+  });
+  rows = await step(1200, {});
+  rows = await step(350, {}, { shoot: true });
+  rows = await step(1200, {});
+  await shot('a-shot');
+  const afterShot = await page.evaluate(() => ({
+    hp: window.__ff.p2.hp,
+    vx: Math.round(Math.abs(window.__ff.p2.body.velocity.x) * 60),
+  }));
+
+  // 2. Drop a loose block right onto P1 (physics impact, no weapon involved)
+  await page.evaluate(() => {
+    const s = window.__ff;
+    const block = s.blocks.find((b) => !b.destroyed && b.body && !b.body.isStatic);
+    if (block) {
+      s.matter.body.setPosition(block.body, {
+        x: s.p1.body.position.x,
+        y: s.p1.body.position.y - 140,
+      });
+      s.matter.body.setVelocity(block.body, { x: 0, y: 10 });
+      s.matter.body.setAngle(block.body, 0.35);
+    }
+  });
+  rows = await step(1800, {});
+  await shot('b-block-drop');
+  const afterBlock = await page.evaluate(() => window.__ff.p1.hp);
+
+  // 3. Dash body-slam into P2: shove only, no HP
+  await page.evaluate(() => {
+    const s = window.__ff;
+    s.matter.body.setPosition(s.p2.body, {
+      x: s.p1.body.position.x + 110,
+      y: s.p1.body.position.y,
+    });
+    s.matter.body.setVelocity(s.p2.body, { x: 0, y: 0 });
+    s.p1.energy = 100;
+    s.p1.dashCooldownMs = 0;
+  });
+  rows = await step(300, { right: true }, { dash: true });
+  rows = await step(1500, { right: true });
+  await shot('c-dash-slam');
+  const afterSlam = await page.evaluate(() => ({
+    hp: window.__ff.p2.hp,
+    vx: Math.round(Math.abs(window.__ff.p2.body.velocity.x) * 60),
+  }));
+
+  console.log(
+    'damage audit | handgun p2',
+    hp0.p2,
+    '->',
+    afterShot.hp,
+    '(knock',
+    afterShot.vx,
+    ') | block drop p1',
+    hp0.p1,
+    '->',
+    afterBlock,
+    '| dash slam p2',
+    afterShot.hp,
+    '->',
+    afterSlam.hp,
+    '(knock',
+    afterSlam.vx,
+    ')'
+  );
 } else if (scenario === 'combat') {
   // Park P2 within handgun range, then land two shots to inspect knockback.
   await page.evaluate(() => {

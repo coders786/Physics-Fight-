@@ -1,6 +1,12 @@
 import Phaser from 'phaser';
 import { sound } from '../audio';
-import { createPixelText, createReturnButton, drawArenaBackdrop, fitWorldCamera } from '../backdrop';
+import {
+  createPixelText,
+  createReturnButton,
+  createViewportBackdrop,
+  drawArenaBackdrop,
+  fitWorldCamera,
+} from '../backdrop';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../constants';
 import { playShutterReveal, transitionWithShutter } from '../shutter';
 import { ensureGameTextures } from '../textures';
@@ -23,6 +29,7 @@ export class ControlsScene extends Phaser.Scene {
     document.body.dataset.state = 'controls';
     ensureGameTextures(this);
     fitWorldCamera(this);
+    createViewportBackdrop(this, { mode: 'grounded' });
     drawArenaBackdrop(this, -100);
     playShutterReveal(this, data);
     this.bgCrates = [];

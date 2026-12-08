@@ -1,6 +1,11 @@
 import Phaser from 'phaser';
 import { sound } from '../audio';
-import { createPixelText, drawArenaBackdrop, fitWorldCamera } from '../backdrop';
+import {
+  createPixelText,
+  createViewportBackdrop,
+  drawArenaBackdrop,
+  fitWorldCamera,
+} from '../backdrop';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../constants';
 import { playShutterReveal, transitionWithShutter } from '../shutter';
 import { ensureGameTextures } from '../textures';
@@ -36,6 +41,7 @@ export class TitleScene extends Phaser.Scene {
     document.body.dataset.state = 'title';
     ensureGameTextures(this);
     fitWorldCamera(this);
+    createViewportBackdrop(this, { mode: 'grounded' });
     drawArenaBackdrop(this, -100);
     playShutterReveal(this, data);
 

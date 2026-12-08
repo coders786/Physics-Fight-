@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { COLORS, GAME_HEIGHT, GAME_WIDTH } from './constants';
+import { COLORS, GAME_HEIGHT, GAME_WIDTH, GROUND_HEIGHT } from './constants';
 
 const SKYLINE_BUILDINGS = [
   { x: 0, w: 96, h: 255 },
@@ -16,6 +16,38 @@ const SKYLINE_BUILDINGS = [
   { x: 1182, w: 94, h: 235 },
 ];
 
+/** Visible world-space rectangle for the current camera zoom / canvas size. */
+export interface WorldViewRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export function getWorldView(scene: Phaser.Scene): WorldViewRect {
+  const cam = scene.cameras.main;
+  const zoom = cam?.zoom || 1;
+  const width = (scene.scale.width || GAME_WIDTH) / zoom;
+  const height = (scene.scale.height || GAME_HEIGHT) / zoom;
+  const cx = cam ? cam.midPoint.x : GAME_WIDTH / 2;
+  const cy = cam ? cam.midPoint.y : GAME_HEIGHT / 2;
+  return {
+    left: cx - width / 2,
+    top: cy - height / 2,
+    right: cx + width / 2,
+    bottom: cy + height / 2,
+    width,
+    height,
+  };
+}
+
+/**
+ * Scales and centres the 1280x720 stage inside the canvas ("contain"), so the
+ * whole arena is always visible whatever the window shape. The leftover area is
+ * filled by `createViewportBackdrop` instead of showing bars.
+ */
 export function fitWorldCamera(scene: Phaser.Scene): () => void {
   const apply = () => {
     const cam = scene.cameras.main;
@@ -24,7 +56,12 @@ export function fitWorldCamera(scene: Phaser.Scene): () => void {
     const vh = scene.scale.height || GAME_HEIGHT;
     const zoom = Math.min(vw / GAME_WIDTH, vh / GAME_HEIGHT);
     cam.setZoom(zoom);
-    cam.centerOn(GAME_WIDTH / 2, GAME_HEIGHT / 2);
+    // Extra vertical space (tall windows) becomes sky above the arena rather
+    // than a black strip of underground below it: bias the stage downwards but
+    // never show more than ~90 units of earth under the floor line.
+    const spareH = Math.max(0, vh / zoom - GAME_HEIGHT);
+    const downwardBias = Math.min(spareH / 2, 90);
+    cam.centerOn(GAME_WIDTH / 2, GAME_HEIGHT / 2 + downwardBias);
   };
   apply();
   scene.scale.on('resize', apply);
@@ -32,6 +69,122 @@ export function fitWorldCamera(scene: Phaser.Scene): () => void {
     scene.scale.off('resize', apply);
   });
   return apply;
+}
+
+export interface ViewportBackdropOptions {
+  /** Grounded arenas get earth strata under the arena, abyss arenas get a void. */
+  mode: 'grounded' | 'abyss';
+  /** World y of the ground surface (grounded mode). */
+  groundTop?: number;
+  /** World y where the abyss darkness starts (abyss mode). */
+  voidTop?: number;
+  /** Draw the dark fog in front of fighters so they sink into the pit. */
+  foregroundVoid?: boolean;
+}
+
+export interface ViewportBackdrop {
+  relayout: () => void;
+  destroy: () => void;
+}
+
+/**
+ * Paints the area outside the 1280x720 stage so any window shape looks
+ * deliberate: sky + tiled skyline always, then either continuous earth strata
+ * (grounded arenas) or a full-height void gradient (abyss arenas), plus an
+ * optional foreground fog that swallows falling fighters.
+ */
+export function createViewportBackdrop(
+  scene: Phaser.Scene,
+  opts: ViewportBackdropOptions
+): ViewportBackdrop {
+  const back = scene.add.graphics().setDepth(-1000);
+  const front = opts.mode === 'abyss' && opts.foregroundVoid !== false
+    ? scene.add.graphics().setDepth(380)
+    : undefined;
+  const groundTop = opts.groundTop ?? GAME_HEIGHT - GROUND_HEIGHT;
+  const voidTop = opts.voidTop ?? GAME_HEIGHT - 70;
+
+  const relayout = () => {
+    const view = getWorldView(scene);
+    const { left, right, top, bottom, width, height } = view;
+
+    back.clear();
+
+    // 1. Sky across the whole viewport
+    back.fillStyle(COLORS.SKY, 1);
+    back.fillRect(left, top, width, height);
+
+    // 2. Repeating skyline silhouette (the 1280-wide pattern tiles seamlessly)
+    back.fillStyle(COLORS.SKYLINE, 1);
+    const pattern = GAME_WIDTH;
+    const firstTile = Math.floor(left / pattern) - 1;
+    const lastTile = Math.ceil(right / pattern) + 1;
+    for (let tile = firstTile; tile <= lastTile; tile++) {
+      const offset = tile * pattern;
+      for (const b of SKYLINE_BUILDINGS) {
+        const bx = offset + b.x;
+        if (bx + b.w < left || bx > right) continue;
+        back.fillRect(bx, GAME_HEIGHT - b.h, b.w, b.h);
+      }
+    }
+
+    if (opts.mode === 'grounded') {
+      // 3a. Continuous earth strata so the floor never ends at the arena edge
+      const strata: Array<{ y: number; h: number; color: number }> = [
+        { y: groundTop, h: 4, color: COLORS.GRASS_TOP },
+        { y: groundTop + 4, h: 3, color: COLORS.GRASS_SHADOW },
+        { y: groundTop + 7, h: 14, color: COLORS.DIRT_BASE },
+        { y: groundTop + 21, h: GROUND_HEIGHT - 21, color: COLORS.BEDROCK_BASE },
+      ];
+      for (const band of strata) {
+        back.fillStyle(band.color, 1);
+        back.fillRect(left, band.y, width, band.h);
+      }
+      // Underground fades into depth instead of ending in a flat black band.
+      const rockTop = groundTop + GROUND_HEIGHT;
+      if (bottom > rockTop) {
+        back.fillGradientStyle(
+          COLORS.BEDROCK_BASE,
+          COLORS.BEDROCK_BASE,
+          COLORS.BEDROCK_DARK,
+          COLORS.BEDROCK_DARK,
+          1,
+          1,
+          1,
+          1
+        );
+        back.fillRect(left, rockTop, width, bottom - rockTop);
+      }
+    } else {
+      // 3b. Void: darkness eases in from the abyss line to the bottom of the view.
+      const fadeTop = voidTop - 90;
+      const voidBottom = Math.max(bottom, GAME_HEIGHT + 40);
+      back.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0, 0, 0.95, 0.95);
+      back.fillRect(left, fadeTop, width, voidBottom - fadeTop);
+      back.fillStyle(0x030606, 1);
+      back.fillRect(left, voidBottom, width, Math.max(0, bottom - voidBottom) + 4);
+    }
+
+    if (front) {
+      front.clear();
+      // Foreground fog: fighters fall behind this and vanish into the pit.
+      const fogTop = GAME_HEIGHT - 8;
+      const fogBottom = Math.max(bottom + 40, GAME_HEIGHT + 120);
+      front.fillGradientStyle(0x030606, 0x030606, 0x030606, 0x030606, 0, 0, 0.85, 0.85);
+      front.fillRect(left, fogTop, width, fogBottom - fogTop);
+    }
+  };
+
+  relayout();
+  scene.scale.on('resize', relayout);
+  const destroy = () => {
+    scene.scale.off('resize', relayout);
+    back.destroy();
+    front?.destroy();
+  };
+  scene.events.once(Phaser.Scenes.Events.SHUTDOWN, destroy);
+
+  return { relayout, destroy };
 }
 
 export function drawArenaBackdrop(scene: Phaser.Scene, depth = -100): Phaser.GameObjects.Container {
@@ -52,16 +205,11 @@ export function drawArenaBackdrop(scene: Phaser.Scene, depth = -100): Phaser.Gam
     }
   }
 
-  // Side/vertical margin fills only when aspect ratio overflows 16:9
-  const leftSky = scene.add.rectangle(-1200, GAME_HEIGHT / 2, 2400, GAME_HEIGHT + 2400, COLORS.SKY);
-  const rightSky = scene.add.rectangle(GAME_WIDTH + 1200, GAME_HEIGHT / 2, 2400, GAME_HEIGHT + 2400, COLORS.SKY);
-  const leftLine = scene.add.rectangle(-1200, GAME_HEIGHT - 255 + 1200, 2400, 2400, COLORS.SKYLINE);
-  const rightLine = scene.add.rectangle(GAME_WIDTH + 1200, GAME_HEIGHT - 235 + 1200, 2400, 2400, COLORS.SKYLINE);
-  const topSky = scene.add.rectangle(GAME_WIDTH / 2, -600, GAME_WIDTH, 1200, COLORS.SKY);
-  const botLine = scene.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT + 600, GAME_WIDTH, 1200, COLORS.SKYLINE);
+  // The margin area is covered by `createViewportBackdrop`, so this only draws
+  // the authored 1280x720 stage itself.
   const mainImg = scene.add.image(GAME_WIDTH / 2, GAME_HEIGHT / 2, texKey);
 
-  container.add([leftSky, rightSky, topSky, botLine, leftLine, rightLine, mainImg]);
+  container.add([mainImg]);
   return container;
 }
 

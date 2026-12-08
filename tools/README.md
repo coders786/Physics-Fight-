@@ -30,8 +30,12 @@ node tools/probe.mjs <scenario> [--arena=N] [--out=dir] [--label=name] [--shots]
 | `dash`     | dash burst speed and energy cost |
 | `push`     | fighter-vs-fighter shoving weight feel |
 | `combat`   | one projectile hit: damage + knockback |
+| `damage`   | damage-source audit: weapon hit vs block drop vs dash slam |
 | `edge`     | centre-of-mass ledge fall / pit death |
 | `stress`   | movement soak: run, jump, dash, reverse |
+
+Durations passed to the internal `step()` helper are **milliseconds** (it converts
+at 90 Hz), so `step(1200)` is ~108 physics frames.
 
 Each run prints a summary (speeds in Matter units *and* px/s) and, with `--out`,
 writes `${label}-summary.json` and `${label}-timeline.json`. `--shots` also saves
