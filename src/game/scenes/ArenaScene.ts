@@ -129,7 +129,7 @@ const WEAPON_DRAWN_WIDTH: Record<WeaponId, number> = {
 
 /** Distance from the cube's centre to the back end of a held weapon, and how low
  * the hands hang below the arm line. */
-const WEAPON_HAND_REAR = 26;
+const WEAPON_HAND_REAR = 32;
 const WEAPON_HAND_DROP = 14;
 /** The weapon's lower edge never goes further than this below the cube's centre
  * (the cube is 48 tall, so 26 keeps it just kissing the fighter's feet). */

@@ -189,7 +189,8 @@ it.
   | Bouncy Plasma | 60 px | Rocket Launcher | 92 px |
   | Boulder Cannon | 66 px | Crystal Staff | 96 px |
 
-  Every length is 1.08x - 2.17x the 48 px cube. `tools/weapon-sheet.mjs`
+  Every length is 1.08x - 2.17x the 48 px cube, and the blades are lit with
+  lighter mid-tones so they read against the teal sky and the wooden cover. `tools/weapon-sheet.mjs`
   regenerates `img/weapons-sheet.png`, a contact sheet of the whole arsenal at
   in-game proportions (run it against a live `npm run dev`).
 
@@ -199,9 +200,9 @@ it.
   made a "grand piano" 36 px wide and the whole arsenal look absent.)
 
   ![Held piano before and after resizing](img/weapons-sizing.png)
-- The back of every weapon starts 26 px out along the aim line, just past the
-  cube's 24 px half-width, so the sprite is *beside* the fighter instead of
-  painted across its face.
+- The back of every weapon starts 32 px out along the aim line - 8 px clear of
+  the cube's 24 px half-width, so the sprite is *beside* the fighter with a gap
+  instead of painted across its face.
 - The hands hang 14 px to the side of the aim line, growing to 26 px as the aim
   goes vertical, so a rifle aimed at the ceiling is held beside the face rather
   than over the visor. Tall items are lifted so their bottom edge never drops

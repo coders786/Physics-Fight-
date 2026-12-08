@@ -254,7 +254,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 1. Duelist Sidearm - stubby revolver with a fat cylinder
       id: 'handgun',
-      palette: { d: '#3a4250', m: '#7c8794', l: '#c3ccd6', a: '#2ff2ff', b: '#ffffff' },
+      palette: { d: '#39434f', m: '#9dabbd', l: '#e6eef7', a: '#2ff2ff', b: '#ffffff' },
       rows: [
         '.............',
         '...#######...',
@@ -270,7 +270,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 2. Rattle SMG - boxy receiver, stubby barrel, long magazine
       id: 'smg',
-      palette: { d: '#453f33', m: '#8a8272', l: '#c3b9a4', a: '#ffd23f', b: '#fff6c2' },
+      palette: { d: '#463f30', m: '#ab9c80', l: '#ecdcbc', a: '#ffd23f', b: '#fff6c2' },
       rows: [
         '.................',
         '....#######......',
@@ -287,7 +287,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 3. Rail Sniper - scope, thin receiver, very long rail barrel
       id: 'sniper',
-      palette: { d: '#33454f', m: '#6b8492', l: '#b3ccd6', a: '#39e0d6', b: '#e8fffd' },
+      palette: { d: '#2f4553', m: '#8fb2c4', l: '#ddf1fa', a: '#39e0d6', b: '#e8fffd' },
       rows: [
         '.........................',
         '......####...............',
@@ -340,7 +340,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 6. Boulder Cannon - squat barrel with a rock loaded in the mouth
       id: 'boulder',
-      palette: { d: '#3a4046', m: '#8e979e', l: '#ced6db', a: '#8b9499', b: '#ffffff' },
+      palette: { d: '#38414a', m: '#b0bcc6', l: '#eef4f8', a: '#8b9499', b: '#ffffff' },
       rows: [
         '..............',
         '........#lll#.',
@@ -362,7 +362,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
       // 7. Grand Piano - propped lid (the diagonal), body, keyboard, legs. The
       // open lid is what makes it read as a piano and not "a grey box".
       id: 'piano',
-      palette: { d: '#1a1f26', m: '#3d4552', l: '#707c8f', a: '#f4f4f4', b: '#ffffff' },
+      palette: { d: '#1d2530', m: '#5a6a80', l: '#9fb0c6', a: '#f4f4f4', b: '#ffffff' },
       rows: [
         '..................',
         '..#...............',
@@ -423,7 +423,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 10. Laser Cannon - coil rings, glowing emitter at the muzzle
       id: 'laser',
-      palette: { d: '#1b4a60', m: '#4891b0', l: '#9fd4e8', a: '#2cf2ff', b: '#ffffff' },
+      palette: { d: '#1b4a60', m: '#5fb2d4', l: '#c9f0ff', a: '#2cf2ff', b: '#ffffff' },
       rows: [
         '...................',
         '...................',
@@ -439,7 +439,7 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     {
       // 11. Rocket Launcher - fat tube, hazard bands, conical warhead
       id: 'rocket',
-      palette: { d: '#43451f', m: '#8f9450', l: '#ccd184', a: '#ff7b1c', b: '#ffe633' },
+      palette: { d: '#3f4420', m: '#aeb463', l: '#e6ec9d', a: '#ff7b1c', b: '#ffe633' },
       rows: [
         '....................',
         '....................',
