@@ -85,6 +85,18 @@ under ~1 px across arenas 3, 8 and 10.
   energy cost at or below 45 for all twelve weapons.
 - Every weapon must keep a distinct `archetype` — enforced by
   `src/game/rules.test.ts` ("every weapon has its own firing archetype").
+- **Your own round can never hurt you.** Every projectile carries its `ownerId`;
+  hits from that owner are shrugged off entirely, and a rocket blast skips its
+  shooter, so a piano dropped on your own head only shoves you around. Aim is
+  still the opponent's problem: friendly-fire immunity is one-way.
+- Rounds are born **outside** the fighter: the spawn point is pushed out along
+  the firing line until the whole round clears the cube, so a plasma orb or a
+  piano never starts half-inside its owner.
+- Bouncy Plasma is a genuine pinball: restitution `0.97`, a third of gravity and
+  no friction, so it ricochets off floors, walls and blocks, charging up ~9% per
+  bounce (and getting visibly hotter as it does).
+- Floor drops are rare: one pickup exists at a time and a new one falls about
+  every 15–21 s (11 s after the round starts).
 
 ## Ammo / energy recharge (per weapon)
 
@@ -137,7 +149,7 @@ character grid in `src/game/textures.ts` (`WEAPONS` table) rendered by
 `drawPixelSprite()` at 2 design px per art pixel, with an automatic 1-pixel
 black outline. Empty padding is trimmed off every grid when the texture is
 built, so the sprite *is* the art and its barrel length can be measured exactly.
-Silhouettes are chosen to be readable at gameplay size (~30-90 px wide):
+Silhouettes are chosen to be readable at gameplay size (~50-105 px wide):
 
 | Weapon | Silhouette |
 | --- | --- |
@@ -147,7 +159,7 @@ Silhouettes are chosen to be readable at gameplay size (~30-90 px wide):
 | Burner | Banded fuel tank, hose, fat nozzle with pilot spark |
 | Bouncy Plasma | Open ring cradle holding a live green orb |
 | Boulder Cannon | Chunky barrel with a round rock loaded above the muzzle |
-| Grand Piano | Lid, body, keyboard, three legs |
+| Grand Piano | Propped lid (the diagonal wedge), body, white keyboard, legs |
 | Cage Launcher | Frame rails with a barred cage seated on top |
 | Jet Arrow | Dart body, swept fins, cyan thruster at the tail |
 | Laser Cannon | Coil rings along a barrel, bright emitter lens |
@@ -170,12 +182,18 @@ it.
 
   | Weapon | Drawn length | Weapon | Drawn length |
   | --- | --- | --- | --- |
-  | Duelist Sidearm | 46 px | Grand Piano | 72 px |
-  | Rattle SMG | 60 px | Cage Launcher | 54 px |
-  | Rail Sniper | 92 px | Jet Arrow | 66 px |
-  | Burner | 74 px | Laser Cannon | 84 px |
-  | Bouncy Plasma | 52 px | Rocket Launcher | 82 px |
-  | Boulder Cannon | 58 px | Crystal Staff | 86 px |
+  | Duelist Sidearm | 52 px | Grand Piano | 82 px |
+  | Rattle SMG | 68 px | Cage Launcher | 62 px |
+  | Rail Sniper | 104 px | Jet Arrow | 74 px |
+  | Burner | 84 px | Laser Cannon | 94 px |
+  | Bouncy Plasma | 60 px | Rocket Launcher | 92 px |
+  | Boulder Cannon | 66 px | Crystal Staff | 96 px |
+
+  Every length is 1.08x - 2.17x the 48 px cube. `tools/weapon-sheet.mjs`
+  regenerates `img/weapons-sheet.png`, a contact sheet of the whole arsenal at
+  in-game proportions (run it against a live `npm run dev`).
+
+  ![The arsenal](img/weapons-sheet.png)
 
   (Scaling by texture instead - `0.6-0.85` of a 24-48 px sprite - is what once
   made a "grand piano" 36 px wide and the whole arsenal look absent.)
@@ -190,5 +208,7 @@ it.
   more than 26 px below the cube's centre - a held piano grazes the floor
   instead of sinking through it.
 - Muzzle flashes are drawn at the true barrel tip (grip + remaining sprite
-  width); projectiles still spawn 26 px from the body centre so a round can
-  never appear on the far side of a wall hugging the fighter.
+  width). Rounds spawn on that line too, far enough out that the whole round
+  clears the cube (`48/2 + round radius + 3`), stepping back towards the fighter
+  if the ideal spot would be inside terrain - so a fired piano never appears
+  half-buried in its own owner.

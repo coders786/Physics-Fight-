@@ -113,18 +113,18 @@ const WEAPON_HOLD: Record<WeaponId, WeaponHold> = {
  * the same units.
  */
 const WEAPON_DRAWN_WIDTH: Record<WeaponId, number> = {
-  handgun: 46,
-  smg: 60,
-  sniper: 92,
-  flamethrower: 74,
-  plasma: 52,
-  boulder: 58,
-  piano: 72,
-  cage: 54,
-  jet: 66,
-  laser: 84,
-  rocket: 82,
-  staff: 86,
+  handgun: 52,
+  smg: 68,
+  sniper: 104,
+  flamethrower: 84,
+  plasma: 60,
+  boulder: 66,
+  piano: 82,
+  cage: 62,
+  jet: 74,
+  laser: 94,
+  rocket: 92,
+  staff: 96,
 };
 
 /** Distance from the cube's centre to the back end of a held weapon, and how low
@@ -353,7 +353,7 @@ export class ArenaScene extends Phaser.Scene {
     pad: 6,
     scale: 1,
   };
-  private pickupSpawnMs = 4500;
+  private pickupSpawnMs = 12000;
   private roundEnded = false;
   private hitstopMs = 0;
   private koSlowMoMs = 0;
@@ -431,7 +431,7 @@ export class ArenaScene extends Phaser.Scene {
     this.fpsSampleMs = 0;
     this.fpsFrameCount = 0;
     this.currentFps = 90;
-    this.pickupSpawnMs = 4200;
+    this.pickupSpawnMs = 11000;
     this.windState = { currentVx: 0, targetVx: 0, timerMs: 2200 };
 
     // Deterministic fixed-timestep Matter world setup (90 Hz native simulation)
@@ -1651,7 +1651,9 @@ export class ArenaScene extends Phaser.Scene {
     const hitBlock = this.bodyToBlock.get(other.id);
 
     if (hitFighter && !hitFighter.dead) {
-      if (hitFighter.id === proj.ownerId && proj.armDelayMs > 0) return;
+      // Your own round never hurts you: the game knows whose bullet it is.
+      // (A thrown piano can still shove you around - it just cannot kill you.)
+      if (hitFighter.id === proj.ownerId) return;
       const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y);
       if ((proj.kind === 'boulder' || proj.kind === 'piano') && speed60 < 3.5) {
         return;
@@ -2063,7 +2065,8 @@ export class ArenaScene extends Phaser.Scene {
     }
 
     for (const f of [this.p1, this.p2]) {
-      if (f.dead) continue;
+      // The shooter walks out of their own blast: rockets cannot suicide you.
+      if (f.dead || f.id === proj.ownerId) continue;
       const dx = f.bodySprite.x - ex;
       const dy = f.bodySprite.y - ey;
       const dist = Math.hypot(dx, dy);
@@ -3269,11 +3272,11 @@ export class ArenaScene extends Phaser.Scene {
           w: 28,
           h: 28,
           isCircle: true,
-          restitution: 0.92,
+          restitution: 0.97,
           friction: 0,
-          frictionAir: 0.001,
-          gravityScale: 0.45,
-          ttlMs: 4500,
+          frictionAir: 0.0008,
+          gravityScale: 0.3,
+          ttlMs: 5200,
         });
         break;
       }
@@ -3705,6 +3708,31 @@ export class ArenaScene extends Phaser.Scene {
         ? ({ type: 'rectangle', width: opts.bodyW, height: opts.bodyH } as const)
         : undefined;
 
+    // A round used to be born 26 px from the shooter's centre - inside the 48 px
+    // cube for anything fatter than a slug, so a plasma orb or a piano spawned
+    // half-buried in its own owner and got flung in a random direction. Push the
+    // spawn point out until the whole round clears the cube, stepping back if
+    // that would put it inside terrain.
+    const halfExtent = opts.isCircle
+      ? opts.w * 0.46
+      : Math.max(opts.bodyW ?? opts.w, opts.bodyH ?? opts.h) * 0.5;
+    const clearOfOwner = PLAYER_SIZE * 0.5 + halfExtent + 3;
+    const ox = owner.bodySprite.x;
+    const oy = owner.bodySprite.y;
+    const awayX = x - ox;
+    const awayY = y - oy;
+    const awayLen = Math.hypot(awayX, awayY);
+    if (awayLen > 0.001) {
+      const ux = awayX / awayLen;
+      const uy = awayY / awayLen;
+      let dist = Math.max(awayLen, clearOfOwner);
+      while (dist > awayLen && this.spawnPointBlocked(ox + ux * dist, oy + uy * dist)) {
+        dist -= 6;
+      }
+      x = ox + ux * dist;
+      y = oy + uy * dist;
+    }
+
     const randAirDrag = (opts.frictionAir ?? 0.002) * Phaser.Math.FloatBetween(0.85, 1.3);
     const sprite = this.matter.add.image(x, y, opts.tex, undefined, {
       shape: shapeOpt,
@@ -3763,6 +3791,13 @@ export class ArenaScene extends Phaser.Scene {
     this.projectiles.push(proj);
     const body = sprite.body as MatterJS.BodyType;
     this.bodyToProj.set(body.id, proj);
+  }
+
+  /** True when a point sits inside static terrain or one of the breakable blocks. */
+  private spawnPointBlocked(x: number, y: number): boolean {
+    const world = this.matter.world.localWorld as unknown as MatterJS.CompositeType;
+    const hits = this.matter.query.point(this.matter.composite.allBodies(world), { x, y }) as MatterJS.BodyType[];
+    return hits.some((b) => b.isStatic || this.bodyToBlock.has(b.id));
   }
 
   private triggerMuzzleFlash(
@@ -4037,8 +4072,9 @@ export class ArenaScene extends Phaser.Scene {
 
   private updatePickups(dtMs: number): void {
     this.pickupSpawnMs -= dtMs;
-    if (this.pickupSpawnMs <= 0 && this.pickups.length < 2) {
-      this.pickupSpawnMs = Phaser.Math.Between(6500, 9000);
+    if (this.pickupSpawnMs <= 0 && this.pickups.length < 1) {
+      // Drops are a rare treat: one on the floor at a time, roughly every 15-21s.
+      this.pickupSpawnMs = Phaser.Math.Between(15000, 21000);
       const types: PickupType[] = ['shield', 'energy', 'medkit'];
       const type = types[Math.floor(Math.random() * types.length)];
       const tex =
