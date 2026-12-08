@@ -56,6 +56,24 @@ export class ControlsScene extends Phaser.Scene {
       shootKey: 'P',
     });
 
+    // Movement primer: the platforming layer is physics-driven, so the rules
+    // that matter (variable jump, wall kick, low ice grip) are spelled out.
+    const tipStyle = { fontSize: 19, color: '#ffe633', shadowOffset: 3, strokeThickness: 5 };
+    createPixelText(
+      this,
+      GAME_WIDTH / 2,
+      588,
+      'TAP JUMP = HOP  \u00b7  HOLD = FULL HEIGHT  \u00b7  JUMP AT A WALL, THEN JUMP AGAIN = WALL KICK',
+      tipStyle
+    ).setDepth(12);
+    createPixelText(
+      this,
+      GAME_WIDTH / 2,
+      618,
+      'ICE HAS NO GRIP - KEEP YOUR MOMENTUM  \u00b7  DASHING THROUGH A WALL BREAKS IT',
+      tipStyle
+    ).setDepth(12);
+
     createReturnButton(this, () => {
       sound.jump();
       transitionWithShutter(this, 'TitleScene');

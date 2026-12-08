@@ -9,6 +9,47 @@ export const STEP_VEL_SCALE = 60 / PHYSICS_HZ;
 
 export const PLAYER_SIZE = 52;
 export const PLAYER_MAX_HP = 120;
+
+/*
+ * Matter.js normalizes every body velocity to its 60 Hz base delta, i.e. one
+ * velocity unit is 60 px/s no matter which fixed step (90 Hz here) is used.
+ * Movement code reads velocity directly in these units and only multiplies by
+ * STEP_VEL_SCALE when converting a desired velocity into one 90 Hz displacement.
+ */
+
+/**
+ * Ground/air movement tuning, expressed in Matter velocity units per second.
+ * 1 unit/s == 60 px/s². Keeping the numbers in one place makes the feel
+ * auditable instead of burying magic factors in the controller.
+ */
+export const MOVE = {
+  runSpeed: 4.3, // 258 px/s
+  iceSpeed: 5.5,
+  airSpeed: 4.1,
+  groundAccel: 34, // u/s² → 2040 px/s²
+  airAccel: 17,
+  turnBoost: 1.9,
+  groundDecel: 52,
+  airDecel: 6,
+  iceAccel: 7,
+  iceDecel: 2.2,
+  snowAccel: 20,
+  snowDecel: 30,
+  maxMomentum: 19,
+  jumpSpeed: 14.4, // 864 px/s → ~196 px apex at gravity 1.9 (clears a 3-block deck)
+  jumpCutFactor: 0.42,
+  fallGravityBoost: 9, // extra u/s² while descending
+  fastFallBoost: 26,
+  maxFallSpeed: 17.5,
+  coyoteMs: 110,
+  jumpBufferMs: 140,
+  wallSlideMaxFall: 3.4,
+  wallJumpPush: 6.6,
+  wallJumpLift: 11.0,
+  wallDetectPx: 10,
+  dashSpeed: 15.5,
+  dashMs: 170,
+};
 export const JUMP_HOLD_MAX_MS = 300;
 export const MAX_ENERGY = 100;
 export const ENERGY_REGEN_PER_SEC = 28;

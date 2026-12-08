@@ -25,7 +25,7 @@ const config: Phaser.Types.Core.GameConfig = {
   physics: {
     default: 'matter',
     matter: {
-      gravity: { x: 0, y: 1.55 },
+      gravity: { x: 0, y: 1.9 },
       enableSleeping: true,
       positionIterations: 6,
       velocityIterations: 4,
@@ -35,4 +35,9 @@ const config: Phaser.Types.Core.GameConfig = {
   scene: [TitleScene, ControlsScene, ArenaScene],
 };
 
-new Phaser.Game(config);
+const game = new Phaser.Game(config);
+
+// Debug hook (opt-in via ?debug=1) so headless tooling can drive scenes directly.
+if (new URLSearchParams(window.location.search).get('debug') === '1') {
+  (window as unknown as { __game?: Phaser.Game }).__game = game;
+}

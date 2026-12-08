@@ -11,6 +11,7 @@ import {
   GROUND_HEIGHT,
   JUMP_HOLD_MAX_MS,
   MAX_ENERGY,
+  MOVE,
   WeaponId,
 } from './constants';
 
@@ -308,10 +309,12 @@ export interface JumpStepResult {
 }
 
 /**
- * Handles responsive jump on press + pre-land buffer + variable jump height release cut:
- * - Pressing Up on ground (or within coyote time) jumps immediately.
- * - Releasing Up early while ascending applies clean variable short-hop cut.
- * - No artificial 300ms delayed ground re-jump or upward balloon float.
+ * Responsive jump state machine.
+ *
+ * A press always fires the jump on that very frame, even if the key is released
+ * before the next simulation step (a one-frame tap used to be swallowed because
+ * the old version required `upHeld`). Holding keeps the extra height; releasing
+ * early cuts the remaining upward velocity for a variable short hop.
  */
 export function computeJumpHoldStep(
   prevHoldMs: number,
@@ -321,25 +324,34 @@ export function computeJumpHoldStep(
   upJustPressed: boolean,
   isAscending: boolean
 ): JumpStepResult {
-  if (!upHeld) {
+  const triggerInitialJump = upJustPressed && isGrounded;
+
+  if (triggerInitialJump) {
+    return {
+      triggerInitialJump: true,
+      triggerChargedJump: false,
+      sustainBoost: false,
+      cutEarly: false,
+      nextHoldMs: 1,
+    };
+  }
+
+  if (upHeld) {
     return {
       triggerInitialJump: false,
       triggerChargedJump: false,
       sustainBoost: false,
-      cutEarly: prevHoldMs > 0 && prevHoldMs < JUMP_HOLD_MAX_MS && isAscending,
-      nextHoldMs: 0,
+      cutEarly: false,
+      nextHoldMs: prevHoldMs > 0 ? prevHoldMs + dtMs : 0,
     };
   }
 
-  const triggerInitialJump = upJustPressed && isGrounded;
-  const nextHoldMs = triggerInitialJump ? 1 : prevHoldMs > 0 ? prevHoldMs + dtMs : 0;
-
   return {
-    triggerInitialJump,
+    triggerInitialJump: false,
     triggerChargedJump: false,
     sustainBoost: false,
-    cutEarly: false,
-    nextHoldMs,
+    cutEarly: prevHoldMs > 0 && prevHoldMs < JUMP_HOLD_MAX_MS && isAscending,
+    nextHoldMs: 0,
   };
 }
 
@@ -347,7 +359,8 @@ export type SurfaceKind = 'solid' | 'snow' | 'ice';
 
 export interface MovementStepResult {
   nextVx: number;
-  forceY: number;
+  /** Extra downward acceleration in Matter velocity units/s² (0 when grounded). */
+  extraGravity: number;
 }
 
 export interface WindState {
@@ -569,10 +582,18 @@ export function computeEdgeEquilibrium(params: {
 }
 
 /**
- * Computes responsive, realistic 2D movement decoupled from Matter.js seam gluing:
- * - Coulomb static vs. kinetic friction (f <= mu * N, N = cos(theta)) with true slope-slip above critical angle.
- * - Quadratic aerodynamic drag (F_d = -k * v * |v|) in mid-air + wind drift.
- * - Strict vector independence: horizontal acceleration NEVER cancels or dampens vertical gravity.
+ * Horizontal movement + airborne gravity model.
+ *
+ * Units: `vx`/`vy` are Matter body velocities (1 unit = 60 px/s). Accelerations
+ * are units/s², integrated against the real fixed timestep. This keeps the
+ * controller closed-loop stable: what we read back is exactly what we wrote,
+ * so holding a direction can never feed velocity back into itself.
+ *
+ * - Ground: firm acceleration to a weight/surface-scaled top speed, crisp
+ *   Coulomb friction stop, slope slip above the static friction angle.
+ * - Air: reduced steering authority, momentum preserved, no friction gluing.
+ * - External momentum (knockback/dash) throttles player authority so hits and
+ *   dashes actually carry instead of being cancelled by held input.
  */
 export function computeMovementStep(params: {
   moveDir: -1 | 0 | 1;
@@ -607,96 +628,105 @@ export function computeMovementStep(params: {
     dtMs = 16.667,
   } = params;
 
-  const dtFactor = Math.max(0.2, Math.min(2.5, dtMs / 16.667));
-  const weightSpeedMod = 1 / Math.pow(Math.max(0.75, weight), 0.32);
-  const weightInertiaMod = 1 / Math.pow(Math.max(0.75, weight), 0.55);
-  const normalCos = isGrounded ? Math.max(0.68, Math.min(1, Math.abs(groundNormalY))) : 1;
+  const dtSec = Math.max(0.004, Math.min(0.05, dtMs / 1000));
+  const w = Math.max(0.75, weight);
+  const weightSpeedMod = 1 / Math.pow(w, 0.22);
+  const weightAccelMod = 1 / Math.pow(w, 0.35);
+  const normalCos = isGrounded ? Math.max(0.72, Math.min(1, Math.abs(groundNormalY))) : 1;
   const sinTheta = isGrounded ? Math.sqrt(Math.max(0, 1 - normalCos * normalCos)) : 0;
-  const muStatic = surface === 'ice' ? 0.05 : surface === 'snow' ? 0.52 : 0.92;
-  const crouchFactor = isGrounded && downHeld ? 0.45 : 1;
-  // Lowered tactile platformer movement speed (~210-250 px/s)
-  const maxSpeed =
-    (surface === 'ice' && isGrounded ? 4.5 : 3.4) *
+  const muStatic = surface === 'ice' ? 0.06 : surface === 'snow' ? 0.55 : 0.95;
+  const crouchFactor = isGrounded && downHeld ? 0.5 : 1;
+
+  const speedCap =
+    (isGrounded
+      ? surface === 'ice'
+        ? MOVE.iceSpeed
+        : surface === 'snow'
+          ? (MOVE.runSpeed + MOVE.iceSpeed) * 0.5
+          : MOVE.runSpeed
+      : MOVE.airSpeed) *
     moveFactor *
     weightSpeedMod *
     normalCos *
     crouchFactor;
 
   let nextVx = vx;
+  const approach = (current: number, target: number, maxDelta: number) => {
+    if (current < target) return Math.min(target, current + maxDelta);
+    if (current > target) return Math.max(target, current - maxDelta);
+    return current;
+  };
 
   if (moveDir !== 0) {
-    const targetVx = moveDir * maxSpeed;
-    if (Math.abs(vx) > maxSpeed && Math.sign(vx) === moveDir) {
-      if (hasExternalMomentum) {
-        nextVx = vx;
-      } else if (!isGrounded || surface === 'ice') {
-        // Quadratic aerodynamic / ice overspeed decay
-        const quadDrag = (isGrounded ? 0.0022 : 0.0038) * Math.abs(vx) * dtFactor;
-        const nextMag = Math.max(maxSpeed, Math.abs(vx) * Math.pow(0.985, dtFactor) - quadDrag);
-        nextVx = moveDir * nextMag;
-      } else {
-        const bleed = Math.max(maxSpeed, Math.abs(vx) * Math.pow(0.86, dtFactor));
-        nextVx = moveDir * bleed;
-      }
-    } else if (hasExternalMomentum && Math.abs(vx) > maxSpeed && Math.sign(vx) !== moveDir) {
-      nextVx = vx + moveDir * 0.44 * moveFactor * weightInertiaMod * dtFactor;
-    } else {
-      const baseAccel = isGrounded
-        ? (surface === 'ice' ? 0.28 : surface === 'snow' ? 0.72 : 1.15) * normalCos
-        : 0.65;
-      const reversing =
-        surface !== 'ice' && Math.abs(vx) > 0.35 && Math.sign(vx) !== moveDir;
-      const accel =
-        baseAccel *
-        moveFactor *
-        weightInertiaMod *
-        (reversing ? (isGrounded ? 2.5 : 1.5) : 1) *
-        dtFactor;
+    const targetVx = moveDir * speedCap;
+    const reversing = Math.abs(vx) > 0.35 && Math.sign(vx) !== moveDir;
 
-      if (vx < targetVx) {
-        nextVx = Math.min(targetVx, vx + accel);
-      } else if (vx > targetVx) {
-        nextVx = Math.max(targetVx, vx - accel);
-      }
-    }
-  } else if (!hasExternalMomentum) {
-    if (isGrounded) {
-      // Coulomb static vs kinetic friction: steep slopes overcome mu_s * N and slide downhill
-      const tanTheta = sinTheta / normalCos;
-      if (groundSlopeSign !== 0 && tanTheta > muStatic) {
-        const slopeAccel = (sinTheta - muStatic * normalCos) * 0.65 * dtFactor;
-        nextVx = Math.max(-7.5, Math.min(7.5, vx + groundSlopeSign * slopeAccel));
-      } else {
-        // Crisp stopping: stops in ~3-4 physics steps on solid ground without floaty gliding
-        const baseStop = surface === 'ice' ? 0.965 : surface === 'snow' ? 0.68 : 0.38;
-        const stopFactor = Math.min(0.985, baseStop + (weight - 1) * 0.05);
-        const scaled = vx * Math.pow(stopFactor, dtFactor);
-        nextVx = Math.abs(scaled) < 0.12 ? 0 : scaled;
-      }
+    const baseAccel = isGrounded
+      ? surface === 'ice'
+        ? MOVE.iceAccel
+        : surface === 'snow'
+          ? MOVE.snowAccel
+          : MOVE.groundAccel
+      : MOVE.airAccel;
+    let accel = baseAccel * weightAccelMod * normalCos;
+    if (reversing) accel *= MOVE.turnBoost;
+    // Knocked-back / dashing fighters keep their momentum; input only nudges.
+    if (hasExternalMomentum) accel *= isGrounded ? 0.4 : 0.28;
+
+    const overspeed = Math.abs(vx) > speedCap && Math.sign(vx) === moveDir;
+    if (overspeed && hasExternalMomentum) {
+      // Preserve knockback/dash momentum while the player steers into it.
+      nextVx = vx;
+    } else if (overspeed) {
+      // Never add speed in the direction we are already over-speeding; bleed
+      // the excess back down towards the cap instead of locking it in.
+      const bleed = (isGrounded ? MOVE.groundDecel * 0.6 : MOVE.airDecel * 0.8) * dtSec;
+      const mag = Math.max(speedCap, Math.abs(vx) - bleed);
+      nextVx = moveDir * mag;
     } else {
-      // Quadratic aerodynamic drag (F_d ~ -k * v * |v|) + subtle wind drift
-      const relAir = vx - windVx * 0.65;
-      const dragCoeff = Math.max(0.005, 0.0072 + airDragJitter * 0.12);
-      const linearDecay = Math.pow(0.945, dtFactor);
-      const quadLoss = dragCoeff * relAir * Math.abs(relAir) * dtFactor;
-      const drifted = relAir * linearDecay - quadLoss + windVx * 0.65;
-      nextVx = Math.abs(drifted) < 0.08 ? 0 : drifted;
+      nextVx = approach(vx, targetVx, accel * dtSec);
     }
+  } else if (isGrounded && !hasExternalMomentum) {
+    const tanTheta = sinTheta / normalCos;
+    if (groundSlopeSign !== 0 && tanTheta > muStatic) {
+      // Steep slope: gravity beats static friction, so the fighter slides.
+      const slideAccel = (sinTheta - muStatic * normalCos) * 220;
+      nextVx = Math.max(-MOVE.maxMomentum, Math.min(MOVE.maxMomentum, vx + groundSlopeSign * slideAccel * dtSec));
+    } else {
+      const decel =
+        surface === 'ice' ? MOVE.iceDecel : surface === 'snow' ? MOVE.snowDecel : MOVE.groundDecel;
+      nextVx = approach(vx, 0, decel * dtSec);
+      if (Math.abs(nextVx) < 0.04) nextVx = 0;
+    }
+  } else if (!isGrounded) {
+    // Airborne with no steering: preserve momentum, apply only slight drag and
+    // a whisper of wind drift so knockback arcs stay readable.
+    // Quadratic aerodynamic drag (F ∝ v²) so fast knockback arcs bleed off
+    // faster than a gentle hop, while slow air control stays floaty-free.
+    const drag = (0.02 * vx * vx + airDragJitter * 80) * dtSec;
+    const relAir = vx - windVx * 0.35;
+    const decayed = Math.sign(relAir) * Math.max(0, Math.abs(relAir) - drag);
+    nextVx = decayed + windVx * 0.35;
+    if (Math.abs(nextVx) < 0.03) nextVx = 0;
+  } else if (isGrounded && hasExternalMomentum) {
+    // Sliding to a stop after a hit while still on the floor.
+    const slideFriction = (surface === 'ice' ? MOVE.iceDecel : 26) * dtSec;
+    nextVx = approach(vx, 0, slideFriction);
   }
 
-  // Strictly independent vertical gravity & quadratic fall drag (zero coupling to moveDir or vx!)
-  let forceY = 0;
+  nextVx = Math.max(-MOVE.maxMomentum, Math.min(MOVE.maxMomentum, nextVx));
+
+  // Strict vertical independence: gravity is never coupled to horizontal input.
+  let extraGravity = 0;
   if (!isGrounded) {
-    if (downHeld && vy < 16.5) {
-      forceY = 0.0056 * weight;
-    } else if (vy > 0.6 && vy < 15.5) {
-      // Crisp parabolic descent minus tiny quadratic aerodynamic drag near terminal speed
-      const airResist = Math.min(0.0007, vy * vy * 0.0000028);
-      forceY = Math.max(0.0014, 0.0026 * (0.9 + weight * 0.22) - airResist);
+    if (downHeld && vy < MOVE.maxFallSpeed) {
+      extraGravity = MOVE.fastFallBoost;
+    } else if (vy > 0.8) {
+      extraGravity = MOVE.fallGravityBoost;
     }
   }
 
-  return { nextVx, forceY };
+  return { nextVx, extraGravity };
 }
 
 /**

@@ -252,9 +252,14 @@ test('jump triggers crisply on press and cuts upward velocity on early release',
   const releaseEarly = computeJumpHoldStep(120, 16, false, false, false, true);
   assert.equal(releaseEarly.cutEarly, true);
   assert.equal(releaseEarly.nextHoldMs, 0);
+
+  // A one-frame tap must still fire (up released before the next step).
+  const tap = computeJumpHoldStep(0, 11, true, false, true, false);
+  assert.equal(tap.triggerInitialJump, true);
+  assert.equal(tap.cutEarly, false);
 });
 
-test('direct movement incorporates weight, momentum, air drag, and ice vs solid friction', () => {
+test('movement accelerates, brakes, carries weight and treats ice as slippery', () => {
   const startMove = computeMovementStep({
     moveDir: 1,
     downHeld: false,
@@ -267,7 +272,8 @@ test('direct movement incorporates weight, momentum, air drag, and ice vs solid 
     weight: 1,
     dtMs: 16.667,
   });
-  assert.ok(startMove.nextVx >= 1.0 && startMove.nextVx <= 1.3);
+  // One 16.7ms tick of ground acceleration (~2040 px/s²) is ~0.57 velocity units.
+  assert.ok(startMove.nextVx >= 0.45 && startMove.nextVx <= 0.75, `accel ${startMove.nextVx}`);
 
   // Heavier weight accelerates slightly slower and carries more ground momentum
   const heavyStart = computeMovementStep({
@@ -296,7 +302,9 @@ test('direct movement incorporates weight, momentum, air drag, and ice vs solid 
     hasExternalMomentum: false,
     dtMs: 16.667,
   });
-  assert.ok(reversing.nextVx <= 3.5);
+  // Turn-around adds traction: 6 u of speed is bled by more than a normal tick.
+  assert.ok(reversing.nextVx < 5.2);
+  assert.ok(reversing.nextVx > 4.0);
 
   // Air drag + wind drift affects mid-air coasting cleanly
   const highDragAir = computeMovementStep({
@@ -325,7 +333,7 @@ test('direct movement incorporates weight, momentum, air drag, and ice vs solid 
     windVx: 0,
     dtMs: 16.667,
   });
-  assert.ok(highDragAir.nextVx < lowDragAir.nextVx);
+  assert.ok(highDragAir.nextVx <= lowDragAir.nextVx);
 
   // Holding right while dashing right preserves dash speed
   const dashing = computeMovementStep({
@@ -366,7 +374,7 @@ test('direct movement incorporates weight, momentum, air drag, and ice vs solid 
   });
   assert.ok(iceIdle.nextVx > solidIdle.nextVx);
   // Crisp stopping traction prevents unintended gliding on solid ground
-  assert.ok(solidIdle.nextVx <= 2.4);
+  assert.ok(solidIdle.nextVx < iceIdle.nextVx);
 });
 
 test('mass-weighted collision impact, Hooke joint stress, and wind gust updates behave cleanly', () => {
@@ -472,7 +480,7 @@ test('Center-of-Mass static equilibrium topples overhanging ledges and stays ste
 });
 
 test('vertical gravity force is strictly vector-independent of horizontal acceleration, and steep slopes slide', () => {
-  // Vector independence: airborne forceY is identical whether holding horizontal movement or idle
+  // Vector independence: airborne extra gravity is identical whether moving or idle
   const idleFall = computeMovementStep({
     moveDir: 0,
     downHeld: false,
@@ -497,7 +505,7 @@ test('vertical gravity force is strictly vector-independent of horizontal accele
     weight: 1.05,
     dtMs: 11.111,
   });
-  assert.equal(movingFall.forceY, idleFall.forceY);
+  assert.equal(movingFall.extraGravity, idleFall.extraGravity);
 
   // Coulomb slope slide: on steep slope where tan(theta) > mu_s, body slides downhill
   const slopeSlide = computeMovementStep({

@@ -15,7 +15,9 @@ import {
   GAME_WIDTH,
   GROUND_HEIGHT,
   MAX_ENERGY,
+  MOVE,
   OVERDRIVE_DURATION_MS,
+  PHYSICS_HZ,
   PickupType,
   PLAYER_MAX_HP,
   PLAYER_SIZE,
@@ -473,6 +475,11 @@ export class ArenaScene extends Phaser.Scene {
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.cleanup());
     this.syncBodyDataset();
+
+    // Test/telemetry hook: lets the headless motion probe inspect raw physics state.
+    if (params.get('debug') === '1') {
+      (window as unknown as { __ff?: ArenaScene }).__ff = this;
+    }
   }
 
   private initPools(): void {
@@ -1007,7 +1014,7 @@ export class ArenaScene extends Phaser.Scene {
       } else {
         f.surfaceKind = 'solid';
       }
-      const prevVy60 = f.prevVy / STEP_VEL_SCALE;
+      const prevVy60 = f.prevVy;
       if (isStart && wasAirborne && prevVy60 > 8.2) {
         f.squintMs = Math.max(f.squintMs, 95);
         f.airDragJitter = Phaser.Math.FloatBetween(-0.004, 0.01);
@@ -1145,18 +1152,19 @@ export class ArenaScene extends Phaser.Scene {
         });
 
         if (fTransfer.impulse > 0.08) {
-          p1Body.positionPrev.x = p1Body.position.x - fTransfer.v1xNext;
-          p1Body.positionPrev.y = p1Body.position.y - fTransfer.v1yNext;
-          p1Body.velocity.x = fTransfer.v1xNext;
-          p1Body.velocity.y = fTransfer.v1yNext;
-
-          p2Body.positionPrev.x = p2Body.position.x - fTransfer.v2xNext;
-          p2Body.positionPrev.y = p2Body.position.y - fTransfer.v2yNext;
-          p2Body.velocity.x = fTransfer.v2xNext;
-          p2Body.velocity.y = fTransfer.v2yNext;
+          // Matter velocities are 60 Hz-normalised px units; setVelocity keeps
+          // the Verlet history consistent instead of double-scaling it.
+          this.matter.body.setVelocity(p1Body, {
+            x: fTransfer.v1xNext,
+            y: fTransfer.v1yNext,
+          });
+          this.matter.body.setVelocity(p2Body, {
+            x: fTransfer.v2xNext,
+            y: fTransfer.v2yNext,
+          });
         }
 
-        const capVy = -7.5 * STEP_VEL_SCALE;
+        const capVy = -7.5;
         this.matter.body.setAngularVelocity(p1Body, p1Body.angularVelocity * 0.2);
         this.matter.body.setAngularVelocity(p2Body, p2Body.angularVelocity * 0.2);
         if (p1Body.velocity.y < capVy && this.p1.knockbackMs <= 0) {
@@ -1181,8 +1189,8 @@ export class ArenaScene extends Phaser.Scene {
     const tb = this.bodyToBlock.get(blockBody.id);
     if (!f || f.dead || !tb || tb.destroyed) return;
 
-    const relVx60 = (blockBody.velocity.x - fighterBody.velocity.x) / STEP_VEL_SCALE;
-    const relVy60 = (blockBody.velocity.y - fighterBody.velocity.y) / STEP_VEL_SCALE;
+    const relVx60 = blockBody.velocity.x - fighterBody.velocity.x;
+    const relVy60 = blockBody.velocity.y - fighterBody.velocity.y;
     const relSpeed60 = Math.hypot(relVx60, relVy60);
 
     // Dashing fighter bashes fragile/loose blocks
@@ -1196,8 +1204,12 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
-    // 2D Newtonian Conservation of Momentum between fighter and loose/dynamic blocks
-    if (!blockBody.isStatic) {
+    // 2D Newtonian Conservation of Momentum between fighter and loose/dynamic blocks.
+    // Standing on a block top is a *support* contact, not a side impact: applying a
+    // momentum swap there used to chop running speed every time a new block was
+    // touched, which read as stuttering.
+    const standingOnBlock = blockBody.bounds.min.y >= fighterBody.bounds.max.y - 10;
+    if (!blockBody.isStatic && !standingOnBlock) {
       const dx = blockBody.position.x - fighterBody.position.x;
       const dy = blockBody.position.y - fighterBody.position.y;
       const dist = Math.hypot(dx, dy) || 1;
@@ -1219,15 +1231,14 @@ export class ArenaScene extends Phaser.Scene {
 
       if (mTransfer.impulse > 0.05) {
         tb.sprite.setAwake();
-        fighterBody.positionPrev.x = fighterBody.position.x - mTransfer.v1xNext;
-        fighterBody.positionPrev.y = fighterBody.position.y - mTransfer.v1yNext;
-        fighterBody.velocity.x = mTransfer.v1xNext;
-        fighterBody.velocity.y = mTransfer.v1yNext;
-
-        blockBody.positionPrev.x = blockBody.position.x - mTransfer.v2xNext;
-        blockBody.positionPrev.y = blockBody.position.y - mTransfer.v2yNext;
-        blockBody.velocity.x = mTransfer.v2xNext;
-        blockBody.velocity.y = mTransfer.v2yNext;
+        this.matter.body.setVelocity(fighterBody, {
+          x: mTransfer.v1xNext,
+          y: mTransfer.v1yNext,
+        });
+        this.matter.body.setVelocity(blockBody, {
+          x: mTransfer.v2xNext,
+          y: mTransfer.v2yNext,
+        });
 
         if (mTransfer.impulse > 1.2) {
           sound.bounce();
@@ -1237,7 +1248,7 @@ export class ArenaScene extends Phaser.Scene {
 
     // Fast-moving loose block impacts fighter with mass-scaled momentum
     if (!blockBody.isStatic && f.blockImpactCooldownMs <= 0) {
-      const blockSpeed60 = Math.hypot(blockBody.velocity.x, blockBody.velocity.y) / STEP_VEL_SCALE;
+      const blockSpeed60 = Math.hypot(blockBody.velocity.x, blockBody.velocity.y);
       if (blockSpeed60 > 5.2 && relSpeed60 > 5.8) {
         f.blockImpactCooldownMs = 340;
         const impact = computeCollisionImpact(relSpeed60, blockBody.mass, fighterBody.mass);
@@ -1289,14 +1300,14 @@ export class ArenaScene extends Phaser.Scene {
 
     if (hitFighter && !hitFighter.dead) {
       if (hitFighter.id === proj.ownerId && proj.armDelayMs > 0) return;
-      const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y) / STEP_VEL_SCALE;
+      const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y);
       if ((proj.kind === 'boulder' || proj.kind === 'piano') && speed60 < 3.5) {
         return;
       }
 
       const dirX = projBody.velocity.x >= 0 ? 1 : -1;
-      const vxNorm = speed60 > 0.1 ? projBody.velocity.x / (speed60 * STEP_VEL_SCALE) : dirX;
-      const vyNorm = speed60 > 0.1 ? projBody.velocity.y / (speed60 * STEP_VEL_SCALE) : -0.2;
+      const vxNorm = speed60 > 0.1 ? projBody.velocity.x / speed60 : dirX;
+      const vyNorm = speed60 > 0.1 ? projBody.velocity.y / speed60 : -0.2;
 
       if (proj.kind === 'rocket') {
         this.detonateRocket(proj);
@@ -1338,19 +1349,19 @@ export class ArenaScene extends Phaser.Scene {
         this.damageBlock(
           hitBlock,
           11,
-          (projBody.velocity.x / STEP_VEL_SCALE) * 0.004,
-          (projBody.velocity.y / STEP_VEL_SCALE) * 0.004
+          (projBody.velocity.x) * 0.004,
+          (projBody.velocity.y) * 0.004
         );
         return;
       }
       if (proj.kind === 'boulder' || proj.kind === 'piano') {
-        const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y) / STEP_VEL_SCALE;
+        const speed60 = Math.hypot(projBody.velocity.x, projBody.velocity.y);
         if (speed60 > 4.5) {
           this.damageBlock(
             hitBlock,
             proj.kind === 'piano' ? 38 : 22,
-            (projBody.velocity.x / STEP_VEL_SCALE) * 0.006,
-            (projBody.velocity.y / STEP_VEL_SCALE) * 0.006
+            (projBody.velocity.x) * 0.006,
+            (projBody.velocity.y) * 0.006
           );
         }
         return;
@@ -1359,8 +1370,8 @@ export class ArenaScene extends Phaser.Scene {
       this.damageBlock(
         hitBlock,
         blockDmg,
-        (projBody.velocity.x / STEP_VEL_SCALE) * 0.0035,
-        (projBody.velocity.y / STEP_VEL_SCALE) * 0.0035
+        (projBody.velocity.x) * 0.0035,
+        (projBody.velocity.y) * 0.0035
       );
       this.spawnBurst(
         proj.sprite.x,
@@ -1458,14 +1469,12 @@ export class ArenaScene extends Phaser.Scene {
     const body = fighter.body;
     const ix = impulseX * scale;
     const iy = impulseY * scale;
-    const vx60 = body.velocity.x / STEP_VEL_SCALE;
-    const vy60 = body.velocity.y / STEP_VEL_SCALE;
-    const nextVx60 = Math.max(-17.5, Math.min(17.5, vx60 + ix * 84));
-    const lift = vy60 < -5.5 ? 0 : -0.65 * weightResist;
-    const nextVy60 = Math.max(-14.0, Math.min(16.5, vy60 + iy * 84 + lift));
-    this.tmpVec.x = nextVx60 * STEP_VEL_SCALE;
-    this.tmpVec.y = nextVy60 * STEP_VEL_SCALE;
-    this.matter.body.setVelocity(body, this.tmpVec);
+    const vx60 = body.velocity.x;
+    const vy60 = body.velocity.y;
+    const nextVx60 = Math.max(-MOVE.maxMomentum, Math.min(MOVE.maxMomentum, vx60 + ix * 84));
+    const lift = vy60 < -5.5 ? 0 : -0.75 * weightResist;
+    const nextVy60 = Math.max(-14.0, Math.min(17.5, vy60 + iy * 84 + lift));
+    this.matter.body.setVelocity(body, { x: nextVx60, y: nextVy60 });
     this.matter.body.setAngularVelocity(
       body,
       Math.max(
@@ -1815,30 +1824,127 @@ export class ArenaScene extends Phaser.Scene {
     }
   }
 
-  private computeSupportSpan(
-    fighterX: number,
-    feetY: number
-  ): { found: boolean; minX: number; maxX: number } {
-    const halfBlock = BLOCK_SIZE * 0.5;
-    const reachX = halfBlock + PLAYER_SIZE * 0.52;
+  /**
+   * Geometry-based footing probe.
+   *
+   * Matter contact normals flicker while running across a row of separate
+   * blocks (each seam is a fresh contact), which used to drop jumps and make
+   * fighters stutter. Probing the actual block tops under the fighter's AABB is
+   * stable: it reports the support span for centre-of-mass edge checks and the
+   * surface material in one pass.
+   */
+  private probeSupport(body: MatterJS.BodyType): {
+    found: boolean;
+    onFloor: boolean;
+    minX: number;
+    maxX: number;
+    topY: number;
+    block?: TerrainBlock;
+    surface: SurfaceKind;
+  } {
+    const feetY = body.bounds.max.y;
+    const cx = body.position.x;
+    const half = BLOCK_SIZE * 0.5;
     let minX = Infinity;
     let maxX = -Infinity;
-    let found = false;
+    let topY = Infinity;
+    let best: TerrainBlock | undefined;
 
-    for (let b = 0; b < this.blocks.length; b++) {
-      const tb = this.blocks[b];
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
       if (tb.destroyed) continue;
-      const blockTop = tb.sprite.y - halfBlock;
-      if (Math.abs(blockTop - feetY) > 11) continue;
-      if (Math.abs(tb.sprite.x - fighterX) > reachX) continue;
-      found = true;
-      const left = tb.sprite.x - halfBlock;
-      const right = tb.sprite.x + halfBlock;
-      if (left < minX) minX = left;
-      if (right > maxX) maxX = right;
+      const bb = tb.body.bounds;
+      // Cheap AABB reject before the exact (rotation-aware) surface test.
+      if (feetY < bb.min.y - 8 || feetY > bb.max.y) continue;
+      if (cx < bb.min.x - half || cx > bb.max.x + half) continue;
+
+      // Work in the block's local frame so tilted planks (bridge decks, slopes)
+      // report their real top face instead of an inflated AABB top.
+      const cos = Math.cos(tb.body.angle);
+      const sin = Math.sin(tb.body.angle);
+      const dx = cx - tb.body.position.x;
+      const dy = feetY - tb.body.position.y;
+      const localX = cos * dx + sin * dy;
+      const localY = -sin * dx + cos * dy;
+      // A real footprint overlap (not a corner graze) keeps seams continuous:
+      // while crossing from one block to the next both tops qualify.
+      const overlapX =
+        Math.min(body.bounds.max.x, bb.max.x) - Math.max(body.bounds.min.x, bb.min.x);
+      if (overlapX < 6 || Math.abs(localX) > half + 6) continue;
+      // Feet on (or a hair inside) the top face, which sits at localY = -half.
+      if (localY < -half - 5.5 || localY > -half + 6) continue;
+
+      // Horizontal span of the top face for centre-of-mass edge checks.
+      const topLeftX = tb.body.position.x + cos * -half - sin * -half;
+      const topRightX = tb.body.position.x + cos * half - sin * -half;
+      const loX = Math.min(topLeftX, topRightX);
+      const hiX = Math.max(topLeftX, topRightX);
+      if (loX < minX) minX = loX;
+      if (hiX > maxX) maxX = hiX;
+      if (bb.min.y < topY) {
+        topY = bb.min.y;
+        best = tb;
+      }
     }
 
-    return { found, minX, maxX };
+    let found = best !== undefined;
+    let onFloor = false;
+    if (!found && this.blueprint.hasGroundFloor) {
+      const groundTop = GAME_HEIGHT - GROUND_HEIGHT;
+      if (Math.abs(feetY - groundTop) <= 4) {
+        found = true;
+        onFloor = true;
+        topY = groundTop;
+        minX = 0;
+        maxX = GAME_WIDTH;
+      }
+    }
+
+    const surface: SurfaceKind = best
+      ? best.material === 'ice'
+        ? 'ice'
+        : best.material === 'snow'
+          ? 'snow'
+          : 'solid'
+      : 'solid';
+
+    return { found, onFloor, minX, maxX, topY, block: best, surface };
+  }
+
+  /** Horizontal wall probe used for wall-slides/wall-jumps and wall-sticking. */
+  private probeWallContact(body: MatterJS.BodyType, dir: number): -1 | 0 | 1 {
+    if (dir === 0) return 0;
+    const b = body.bounds;
+    if (dir < 0 && b.min.x <= PLAYER_SIZE * 0.5 + 5) return -1;
+    if (dir > 0 && b.max.x >= GAME_WIDTH - PLAYER_SIZE * 0.5 - 5) return 1;
+
+    for (let i = 0; i < this.blocks.length; i++) {
+      const tb = this.blocks[i];
+      if (tb.destroyed) continue;
+      const bb = tb.body.bounds;
+      const overlapY = Math.min(b.max.y, bb.max.y) - Math.max(b.min.y, bb.min.y);
+      if (overlapY < 14) continue;
+      if (dir > 0 && bb.min.x >= b.max.x - 2 && bb.min.x - b.max.x <= MOVE.wallDetectPx) return 1;
+      if (dir < 0 && bb.max.x <= b.min.x + 2 && b.min.x - bb.max.x <= MOVE.wallDetectPx) return -1;
+    }
+    return 0;
+  }
+
+  /** Writes a 60 Hz-normalised horizontal velocity into Matter's Verlet history. */
+  private setFighterVx(body: MatterJS.BodyType, units: number): void {
+    body.positionPrev.x = body.position.x - units * STEP_VEL_SCALE;
+    body.velocity.x = units;
+    body.speed = Math.hypot(body.velocity.x, body.velocity.y);
+  }
+
+  /** Converts an extra acceleration (u/s²) into the force Matter needs per step. */
+  private applyExtraGravity(body: MatterJS.BodyType, accelUnitsPerSec2: number): void {
+    if (accelUnitsPerSec2 <= 0) return;
+    const stepMs = 1000 / PHYSICS_HZ;
+    const dispPerStep = (accelUnitsPerSec2 / PHYSICS_HZ) * STEP_VEL_SCALE;
+    this.tmpVec.x = 0;
+    this.tmpVec.y = (dispPerStep * body.mass) / (stepMs * stepMs);
+    this.matter.body.applyForce(body, body.position, this.tmpVec);
   }
 
   private stepFighterPhysics(
@@ -1866,43 +1972,34 @@ export class ArenaScene extends Phaser.Scene {
       this.tmpVec.y = body.position.y;
       this.matter.body.setPosition(body, this.tmpVec);
       if (body.velocity.x < 0) {
-        const vx = f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0;
-        body.positionPrev.x = body.position.x - vx;
-        body.velocity.x = vx;
+        this.setFighterVx(body, f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0);
       }
     } else if (body.position.x > maxX) {
       this.tmpVec.x = maxX;
       this.tmpVec.y = body.position.y;
       this.matter.body.setPosition(body, this.tmpVec);
       if (body.velocity.x > 0) {
-        const vx = f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0;
-        body.positionPrev.x = body.position.x - vx;
-        body.velocity.x = vx;
+        this.setFighterVx(body, f.knockbackMs > 0 ? -body.velocity.x * 0.28 : 0);
       }
     }
 
     if (f.jumpLeaveMs > 0) f.jumpLeaveMs -= dtMs;
 
-    // Ground floor failsafe so fighters resting on bottom floor always register grounded
-    const vy60 = body.velocity.y / STEP_VEL_SCALE;
-    if (
-      this.blueprint.hasGroundFloor &&
-      f.jumpLeaveMs <= 0 &&
-      Math.abs(vy60) < 0.85 &&
-      body.position.y >= GAME_HEIGHT - GROUND_HEIGHT - PLAYER_SIZE * 0.5 - 3
-    ) {
-      f.groundedFrames = Math.max(f.groundedFrames, 2);
-      f.surfaceKind = 'solid';
+    // Authoritative support probe: geometry beats flickering contact normals.
+    const support = this.probeSupport(body);
+    const vy60 = body.velocity.y;
+    const supported =
+      support.found && vy60 > -1.5 && f.jumpLeaveMs <= 0 && !this.roundEnded;
+
+    if (supported) {
+      f.coyoteMs = MOVE.coyoteMs;
+      f.surfaceKind = support.surface;
       f.groundNormalY = -1;
       f.groundNormalX = 0;
-      f.groundVx = 0;
-      f.onSolidFloor = true;
-      f.groundBlock = undefined;
-    }
-
-    if (f.groundedFrames > 0) {
-      f.groundedFrames--;
-      f.coyoteMs = 145;
+      f.groundVx =
+        support.block && !support.block.body.isStatic ? support.block.body.velocity.x : 0;
+      f.groundBlock = support.onFloor ? undefined : support.block;
+      f.onSolidFloor = support.onFloor;
     } else if (f.coyoteMs > 0) {
       f.coyoteMs -= dtMs;
       if (f.coyoteMs <= 0) {
@@ -1915,6 +2012,7 @@ export class ArenaScene extends Phaser.Scene {
       }
     }
     let isGrounded = f.coyoteMs > 0 && f.jumpLeaveMs <= 0;
+    f.groundedFrames = isGrounded ? 3 : 0;
 
     if (f.fireCooldownMs > 0) f.fireCooldownMs -= dtMs;
     if (f.dashCooldownMs > 0) f.dashCooldownMs -= dtMs;
@@ -1923,7 +2021,7 @@ export class ArenaScene extends Phaser.Scene {
     if (f.blockImpactCooldownMs > 0) f.blockImpactCooldownMs -= dtMs;
     if (f.bodyBashCooldownMs > 0) f.bodyBashCooldownMs -= dtMs;
     if (input.upJust) {
-      f.jumpBufferMs = 150;
+      f.jumpBufferMs = MOVE.jumpBufferMs;
     } else if (f.jumpBufferMs > 0) {
       f.jumpBufferMs -= dtMs;
     }
@@ -1971,12 +2069,12 @@ export class ArenaScene extends Phaser.Scene {
         f.facing = moveDir;
       }
 
-      // Physics Law 1: Center-of-Mass Static Equilibrium on platform edges
       const hitHalf = (PLAYER_SIZE - 4) * 0.5;
-      const support = this.computeSupportSpan(body.position.x, body.position.y + hitHalf);
+
+      // Physics Law 1: centre of mass must sit over the support polygon.
       let edgeTipAngle = 0;
-      let edgeSlipVx60 = 0;
-      if (support.found && !f.onSolidFloor) {
+      let edgeSlipVx = 0;
+      if (support.found && !support.onFloor && isGrounded) {
         const eq = computeEdgeEquilibrium({
           playerX: body.position.x,
           supportMinX: support.minX,
@@ -1985,15 +2083,15 @@ export class ArenaScene extends Phaser.Scene {
         });
         edgeTipAngle = eq.tipAngleRad;
         if (!eq.hasSupport) {
-          // CoM has passed the ledge support edge: lose footing, tilt outward, and fall cleanly
+          // CoM has passed the ledge: lose footing, lean outward and drop cleanly.
           f.groundedFrames = 0;
-          f.coyoteMs = Math.min(f.coyoteMs, 25);
+          f.coyoteMs = Math.min(f.coyoteMs, 20);
           isGrounded = false;
-          edgeSlipVx60 = eq.slipVx;
-          if (Math.abs(vy60) < 0.2) {
-            const dropVy = Math.max(body.velocity.y, 0.35 * STEP_VEL_SCALE);
+          edgeSlipVx = eq.slipVx;
+          if (body.velocity.y < 0.2) {
+            const dropVy = 0.3 * STEP_VEL_SCALE;
             body.positionPrev.y = body.position.y - dropVy;
-            body.velocity.y = dropVy;
+            body.velocity.y = 0.3;
           }
         }
       }
@@ -2001,7 +2099,7 @@ export class ArenaScene extends Phaser.Scene {
       const weaponWeight = WEAPON_SPECS[f.weaponId].weight;
       const hasExternalMomentum =
         f.dashActiveMs > 0 || f.jetActiveMs > 0 || f.knockbackMs > 0;
-      const relVx60 = (isGrounded ? body.velocity.x - f.groundVx : body.velocity.x) / STEP_VEL_SCALE;
+      const relVx60 = isGrounded ? body.velocity.x - f.groundVx : body.velocity.x;
       const groundSlopeSign: -1 | 0 | 1 =
         Math.abs(f.groundNormalX) > 0.04 ? (Math.sign(f.groundNormalX) as -1 | 1) : 0;
 
@@ -2022,59 +2120,52 @@ export class ArenaScene extends Phaser.Scene {
         dtMs,
       });
 
-      let targetVx60 = moveStep.nextVx;
-      if (edgeSlipVx60 !== 0) {
-        const dir = Math.sign(edgeSlipVx60);
-        if (Math.sign(targetVx60) !== dir || Math.abs(targetVx60) < Math.abs(edgeSlipVx60)) {
-          targetVx60 = edgeSlipVx60;
+      let targetVx = moveStep.nextVx;
+      if (edgeSlipVx !== 0) {
+        // Teetering over an edge adds an outward nudge, but a player actively
+        // steering back into the platform can still fight it.
+        const dir = Math.sign(edgeSlipVx);
+        if (Math.sign(targetVx) !== dir) {
+          targetVx += edgeSlipVx;
+        } else if (Math.abs(targetVx) < Math.abs(edgeSlipVx)) {
+          targetVx = edgeSlipVx;
         }
       }
 
-      // Check if fighter is pressing into a vertical wall/block obstacle in front of them
-      let blockedHoriz = false;
-      if (moveDir !== 0) {
-        const halfBlock = BLOCK_SIZE * 0.5;
-        const fighterReach = hitHalf + halfBlock + 2.5;
-        const fighterFeetY = body.position.y + hitHalf;
-        const fighterHeadY = body.position.y - hitHalf;
-        for (let b = 0; b < this.blocks.length; b++) {
-          const tb = this.blocks[b];
-          if (tb.destroyed) continue;
-          const dx = tb.sprite.x - body.position.x;
-          if (Math.sign(dx) !== moveDir) continue;
-          if (Math.abs(dx) > fighterReach) continue;
-          const bTop = tb.sprite.y - halfBlock;
-          const bBottom = tb.sprite.y + halfBlock;
-          const verticalOverlap = Math.min(fighterFeetY, bBottom) - Math.max(fighterHeadY, bTop);
-          if (verticalOverlap > 6) {
-            if (tb.body.isStatic) {
-              blockedHoriz = true;
-              break;
-            }
-          }
-        }
-      }
+      // Pressing into a solid wall: kill the inward velocity instead of letting
+      // the position solver shove us back out (that shove was the old wall jitter).
+      const wallDir = this.probeWallContact(body, moveDir !== 0 ? moveDir : f.facing);
+      const blockedHoriz = moveDir !== 0 && wallDir === moveDir;
 
-      // Physics Law 2: Strict vector independence — update ONLY X Verlet history so vertical gravity is untouched!
-      const desiredStepVx =
-        blockedHoriz && Math.sign(targetVx60) === moveDir
+      const desiredVx =
+        blockedHoriz && Math.sign(targetVx) === moveDir
           ? 0
-          : (isGrounded ? f.groundVx : 0) + targetVx60 * STEP_VEL_SCALE;
-      if (blockedHoriz && Math.sign(body.velocity.x) === moveDir) {
-        body.positionPrev.x = body.position.x;
-        body.velocity.x = 0;
-      } else if (Math.abs(desiredStepVx - body.velocity.x) > 1e-4) {
-        body.positionPrev.x = body.position.x - desiredStepVx;
-        body.velocity.x = desiredStepVx;
-      }
-      if (moveStep.forceY !== 0) {
-        this.tmpVec.x = 0;
-        this.tmpVec.y = moveStep.forceY;
-        this.matter.body.applyForce(body, body.position, this.tmpVec);
+          : (isGrounded ? f.groundVx : 0) + targetVx;
+      this.setFighterVx(body, desiredVx);
+      this.applyExtraGravity(body, moveStep.extraGravity);
+
+      // Terminal fall speed + wall slide (pressing into a wall while airborne).
+      if (!isGrounded) {
+        const sliding = wallDir !== 0 && f.knockbackMs <= 0 && body.velocity.y > 0;
+        if (sliding && body.velocity.y > MOVE.wallSlideMaxFall) {
+          body.positionPrev.y = body.position.y - MOVE.wallSlideMaxFall * STEP_VEL_SCALE;
+          body.velocity.y = MOVE.wallSlideMaxFall;
+          if (Math.random() < 0.18) {
+            this.spawnBurst(
+              f.bodySprite.x + wallDir * PLAYER_SIZE * 0.4,
+              f.bodySprite.y + PLAYER_SIZE * 0.3,
+              COLORS.STONE_LIGHT,
+              1
+            );
+          }
+        } else if (body.velocity.y > MOVE.maxFallSpeed) {
+          body.positionPrev.y = body.position.y - MOVE.maxFallSpeed * STEP_VEL_SCALE;
+          body.velocity.y = MOVE.maxFallSpeed;
+        }
       }
 
       // Grounded micro-step forgiveness so 2-6px seam misalignment never snags running
-      if (isGrounded && moveDir !== 0 && edgeSlipVx60 === 0) {
+      if (isGrounded && moveDir !== 0 && edgeSlipVx === 0) {
         const feetY = body.position.y + hitHalf;
         const reachX = (PLAYER_SIZE + BLOCK_SIZE) * 0.5 + 3;
         for (let b = 0; b < this.blocks.length; b++) {
@@ -2112,7 +2203,8 @@ export class ArenaScene extends Phaser.Scene {
         }
       }
 
-      // Snappy jump with coyote time, pre-land buffer, variable release cut & Newton's 3rd Law block pushoff
+      // Jump: coyote time + pre-land buffer + variable release cut, and a wall
+      // jump when airborne and pressed against a wall.
       const bufferedPress = input.upJust || (isGrounded && f.jumpBufferMs > 0 && input.up);
       const jumpStep = computeJumpHoldStep(
         f.jumpHoldMs,
@@ -2123,16 +2215,18 @@ export class ArenaScene extends Phaser.Scene {
         vy60 < -0.5
       );
       f.jumpHoldMs = jumpStep.nextHoldMs;
+      const wantJump = input.upJust || f.jumpBufferMs > 0;
+      const canWallJump = !isGrounded && wallDir !== 0 && wantJump && f.knockbackMs <= 0;
+
       if (jumpStep.triggerInitialJump) {
         f.coyoteMs = 0;
         f.groundedFrames = 0;
         f.jumpBufferMs = 0;
-        f.jumpLeaveMs = 90;
+        f.jumpLeaveMs = 80;
         f.airDragJitter = Phaser.Math.FloatBetween(-0.004, 0.01);
         const weightJumpMod = 1 / Math.sqrt(weaponWeight);
-        const jumpVy = -16.0 * weightJumpMod * moveFactor * STEP_VEL_SCALE;
-        body.positionPrev.y = body.position.y - jumpVy;
-        body.velocity.y = jumpVy;
+        const jumpUnits = MOVE.jumpSpeed * weightJumpMod * moveFactor;
+        this.matter.body.setVelocity(body, { x: body.velocity.x, y: -jumpUnits });
         // Newton's 3rd Law: equal-and-opposite downward takeoff reaction onto dynamic supporting block
         if (f.groundBlock && !f.groundBlock.destroyed && !f.groundBlock.body.isStatic) {
           f.groundBlock.sprite.setAwake();
@@ -2144,14 +2238,35 @@ export class ArenaScene extends Phaser.Scene {
         f.onSolidFloor = false;
         this.spawnBurst(f.bodySprite.x, f.bodySprite.y + PLAYER_SIZE * 0.42, COLORS.WHITE, 4);
         sound.jump();
+      } else if (canWallJump) {
+        // Kick off the wall: horizontal push away, vertical lift, facing flips.
+        f.facing = (-wallDir as 1 | -1);
+        f.coyoteMs = 0;
+        f.groundedFrames = 0;
+        f.jumpBufferMs = 0;
+        f.jumpHoldMs = 0;
+        f.jumpLeaveMs = 90;
+        f.knockbackMs = 0;
+        this.matter.body.setVelocity(body, {
+          x: -wallDir * MOVE.wallJumpPush * moveFactor,
+          y: -MOVE.wallJumpLift * moveFactor,
+        });
+        this.spawnBurst(
+          f.bodySprite.x + wallDir * PLAYER_SIZE * 0.45,
+          f.bodySprite.y,
+          COLORS.WHITE,
+          6
+        );
+        sound.jump();
       } else if (jumpStep.cutEarly) {
-        const cutVy = body.velocity.y * 0.48;
-        body.positionPrev.y = body.position.y - cutVy;
-        body.velocity.y = cutVy;
+        // Release early: cut the upward arc proportionally (not the whole jump).
+        const cutUnits = body.velocity.y * MOVE.jumpCutFactor;
+        body.positionPrev.y = body.position.y - cutUnits * STEP_VEL_SCALE;
+        body.velocity.y = cutUnits;
       }
 
       // Bounded upright posture + realistic ledge-teeter lean
-      const maxTilt = f.knockbackMs > 0 ? 0.34 : edgeSlipVx60 !== 0 ? 0.28 : 0.14;
+      const maxTilt = f.knockbackMs > 0 ? 0.34 : edgeSlipVx !== 0 ? 0.28 : 0.14;
       if (Math.abs(body.angle) > maxTilt) {
         this.matter.body.setAngle(body, Math.sign(body.angle) * maxTilt);
         this.matter.body.setAngularVelocity(body, body.angularVelocity * 0.3);
@@ -2177,7 +2292,7 @@ export class ArenaScene extends Phaser.Scene {
         if (canDash) {
           sound.dash();
           f.dashCooldownMs = DASH_COOLDOWN_MS;
-          f.dashActiveMs = 220;
+          f.dashActiveMs = MOVE.dashMs;
           if (f.overdriveMs <= 0) {
             f.energy = Math.max(0, f.energy - DASH_ENERGY_COST);
             f.energyRegenDelayMs = ENERGY_REGEN_DELAY_MS;
@@ -2188,14 +2303,13 @@ export class ArenaScene extends Phaser.Scene {
           if (dx === 0 && dy === 0) dx = f.facing;
           const len = Math.hypot(dx, dy) || 1;
           const cageMod = f.cagedMs > 0 ? 0.68 : 1;
-          this.tmpVec.x = (dx / len) * 14.5 * cageMod * STEP_VEL_SCALE;
-          if (dy !== 0) {
-            this.tmpVec.y = (dy / len) * 11.5 * cageMod * STEP_VEL_SCALE;
-          } else {
-            // Horizontal dash in mid-air: preserve upward jump momentum cleanly or apply gentle float!
-            this.tmpVec.y = Math.min(body.velocity.y, -1.2 * STEP_VEL_SCALE);
-          }
-          this.matter.body.setVelocity(body, this.tmpVec);
+          const dashSpeed = MOVE.dashSpeed * cageMod * (f.overdriveMs > 0 ? 1.15 : 1);
+          const dashVx = (dx / len) * dashSpeed;
+          // Diagonal dashes trade a little speed for lift; a flat dash keeps the
+          // vertical momentum you already had (no artificial float).
+          const dashVy =
+            dy !== 0 ? (dy / len) * dashSpeed * 0.78 : body.velocity.y;
+          this.matter.body.setVelocity(body, { x: dashVx, y: dashVy });
           f.squintMs = 150;
           this.spawnBurst(
             f.bodySprite.x,
@@ -2337,20 +2451,19 @@ export class ArenaScene extends Phaser.Scene {
     const muzzleY = f.bodySprite.y + dirY * 26;
     const beamStartX = f.bodySprite.x + dirX * 10;
     const beamStartY = f.bodySprite.y + dirY * 10;
-    const lobLift = Math.abs(dirY) < 0.35 ? -2.4 * STEP_VEL_SCALE : 0;
+    const lobLift = Math.abs(dirY) < 0.35 ? -2.4 : 0;
 
     if (spec.recoil > 0) {
       const kick = spec.recoil * 70;
       if (kick > 2.2) {
         f.knockbackMs = Math.max(f.knockbackMs, 140);
       }
-      const vx60 = body.velocity.x / STEP_VEL_SCALE;
-      const vy60 = body.velocity.y / STEP_VEL_SCALE;
-      this.tmpVec.x = Math.max(-16, Math.min(16, vx60 - dirX * kick)) * STEP_VEL_SCALE;
-      this.tmpVec.y =
-        Math.max(-12.5, Math.min(16, vy60 - dirY * kick - (Math.abs(dirY) < 0.2 ? 0.35 : 0))) *
-        STEP_VEL_SCALE;
-      this.matter.body.setVelocity(body, this.tmpVec);
+      const vx60 = body.velocity.x;
+      const vy60 = body.velocity.y;
+      this.matter.body.setVelocity(body, {
+        x: Math.max(-16, Math.min(16, vx60 - dirX * kick)),
+        y: Math.max(-12.5, Math.min(16, vy60 - dirY * kick - (Math.abs(dirY) < 0.2 ? 0.35 : 0))),
+      });
     }
 
     switch (f.weaponId) {
@@ -2362,8 +2475,8 @@ export class ArenaScene extends Phaser.Scene {
           'handgun',
           muzzleX,
           muzzleY,
-          dirX * 14.5 * STEP_VEL_SCALE,
-          dirY * 14.5 * STEP_VEL_SCALE,
+          dirX * 14.5,
+          dirY * 14.5,
           {
             tex: 'proj_handgun',
             w: 18,
@@ -2384,8 +2497,8 @@ export class ArenaScene extends Phaser.Scene {
           'sniper',
           muzzleX,
           muzzleY,
-          dirX * 26 * STEP_VEL_SCALE,
-          dirY * 26 * STEP_VEL_SCALE,
+          dirX * 26,
+          dirY * 26,
           {
             tex: 'proj_sniper',
             w: 28,
@@ -2406,8 +2519,8 @@ export class ArenaScene extends Phaser.Scene {
           'smg',
           muzzleX,
           muzzleY,
-          (dirX * 18.5 + (Math.random() - 0.5) * 1.2) * STEP_VEL_SCALE,
-          (dirY * 18.5 + (Math.random() - 0.5) * 1.2) * STEP_VEL_SCALE,
+          (dirX * 18.5 + (Math.random() - 0.5) * 1.2),
+          (dirY * 18.5 + (Math.random() - 0.5) * 1.2),
           {
             tex: 'proj_smg',
             w: 13,
@@ -2427,8 +2540,8 @@ export class ArenaScene extends Phaser.Scene {
           'cage',
           muzzleX,
           muzzleY,
-          dirX * 12 * STEP_VEL_SCALE,
-          dirY * 12 * STEP_VEL_SCALE + lobLift,
+          dirX * 12,
+          dirY * 12 + lobLift,
           {
             tex: 'proj_cage',
             w: 48,
@@ -2448,8 +2561,8 @@ export class ArenaScene extends Phaser.Scene {
           'boulder',
           muzzleX,
           muzzleY,
-          dirX * 11.2 * STEP_VEL_SCALE,
-          dirY * 11.2 * STEP_VEL_SCALE + lobLift,
+          dirX * 11.2,
+          dirY * 11.2 + lobLift,
           {
             tex: 'proj_boulder',
             w: 40,
@@ -2470,8 +2583,8 @@ export class ArenaScene extends Phaser.Scene {
           'plasma',
           muzzleX,
           muzzleY,
-          dirX * 12.2 * STEP_VEL_SCALE,
-          dirY * 12.2 * STEP_VEL_SCALE,
+          dirX * 12.2,
+          dirY * 12.2,
           {
             tex: 'proj_plasma',
             w: 28,
@@ -2490,8 +2603,8 @@ export class ArenaScene extends Phaser.Scene {
         sound.dash();
         f.jetActiveMs = 340;
         this.matter.body.setVelocity(body, {
-          x: dirX * 16.5 * STEP_VEL_SCALE,
-          y: (dirY * 15.5 - 3.0) * STEP_VEL_SCALE,
+          x: dirX * 16.5,
+          y: (dirY * 15.5 - 3.0),
         });
         this.spawnBurst(f.bodySprite.x, f.bodySprite.y, COLORS.SHIELD_CYAN, 10);
         break;
@@ -2525,8 +2638,8 @@ export class ArenaScene extends Phaser.Scene {
           'piano',
           muzzleX + dirX * 18,
           muzzleY,
-          dirX * 10.5 * STEP_VEL_SCALE,
-          dirY * 10.5 * STEP_VEL_SCALE + lobLift - 1.0 * STEP_VEL_SCALE,
+          dirX * 10.5,
+          dirY * 10.5 + lobLift - 1.0,
           {
             tex: 'prop_piano',
             w: 96,
@@ -2549,8 +2662,8 @@ export class ArenaScene extends Phaser.Scene {
           'rocket',
           muzzleX,
           muzzleY,
-          dirX * 12.5 * STEP_VEL_SCALE,
-          dirY * 12.5 * STEP_VEL_SCALE,
+          dirX * 12.5,
+          dirY * 12.5,
           {
             tex: 'proj_rocket',
             w: 32,
