@@ -39,6 +39,36 @@ const config: Phaser.Types.Core.GameConfig = {
 
 const game = new Phaser.Game(config);
 
+/**
+ * Keeps the canvas glued to its container.
+ *
+ * Phaser only re-sizes on a *window* resize, so a game embedded in a panel,
+ * iframe or flex/grid cell can be left rendering at a stale size (the classic
+ * symptom: HUD laid out for an old width, arena clipped at one edge). This
+ * watches the parent element itself, plus a low-frequency self-heal so a boot
+ * inside a zero/short-lived layout is corrected as soon as the host settles.
+ */
+const syncCanvasSize = (): void => {
+  const parent = (document.getElementById('game-root') ?? document.body) as HTMLElement;
+  const w = Math.max(1, Math.floor(parent.clientWidth || window.innerWidth));
+  const h = Math.max(1, Math.floor(parent.clientHeight || window.innerHeight));
+  if (Math.abs(game.scale.width - w) > 1 || Math.abs(game.scale.height - h) > 1) {
+    game.scale.resize(w, h);
+  }
+};
+
+const hostElement = document.getElementById('game-root') ?? document.body;
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => syncCanvasSize()).observe(hostElement);
+}
+window.addEventListener('resize', syncCanvasSize);
+window.addEventListener('orientationchange', syncCanvasSize);
+window.visualViewport?.addEventListener('resize', syncCanvasSize);
+// Backstop for hosts that resize without firing any event (CSS zoom, panel
+// transitions, iframes inside transformed containers).
+window.setInterval(syncCanvasSize, 400);
+syncCanvasSize();
+
 // Debug hook (opt-in via ?debug=1) so headless tooling can drive scenes directly.
 if (new URLSearchParams(window.location.search).get('debug') === '1') {
   (window as unknown as { __game?: Phaser.Game }).__game = game;

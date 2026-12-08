@@ -1174,8 +1174,8 @@ function buildArena9(): ArenaBlueprint {
     name: 'Twin Wood Towers',
     hasSnowWeather: false,
     hasGroundFloor: false,
-    p1Spawn: gridToWorld(1.5, 7.6),
-    p2Spawn: gridToWorld(19.5, 7.6),
+    p1Spawn: gridToWorld(1.5, 8.4),
+    p2Spawn: gridToWorld(19.5, 8.4),
     blocks,
   };
 }

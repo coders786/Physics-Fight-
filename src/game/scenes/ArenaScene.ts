@@ -71,6 +71,15 @@ interface ArenaSceneData {
   shutterReveal?: boolean;
 }
 
+// Compact (near-square) weapon icons would otherwise sit dead-centre on the
+// fighter's face; nudge them out along the aim direction so they read as held.
+const WEAPON_ICON_HOLD: Partial<Record<WeaponId, number>> = {
+  cage: 13,
+  boulder: 14,
+  plasma: 13,
+  piano: 12,
+};
+
 interface TerrainBlock {
   sprite: Phaser.Physics.Matter.Image;
   body: MatterJS.BodyType;
@@ -481,6 +490,10 @@ export class ArenaScene extends Phaser.Scene {
     this.buildArenaTerrain(this.blueprint);
     this.p1 = this.createFighter(1, this.blueprint.p1Spawn.x, this.blueprint.p1Spawn.y, p1Weapon);
     this.p2 = this.createFighter(2, this.blueprint.p2Spawn.x, this.blueprint.p2Spawn.y, p2Weapon);
+    // Some blueprints put spawns very close to a tower/deck cap: lift the
+    // fighters clear so they never start half-buried in the terrain.
+    this.liftOutOfTerrain(this.p1);
+    this.liftOutOfTerrain(this.p2);
 
     this.weatherGfx = this.add.graphics().setDepth(-10);
     if (this.blueprint.hasSnowWeather) {
@@ -739,6 +752,27 @@ export class ArenaScene extends Phaser.Scene {
     a.joints.push(joint);
     b.joints.push(joint);
     this.joints.push(joint);
+  }
+
+  private liftOutOfTerrain(fighter: Fighter): void {
+    const body = fighter.body;
+    for (let pass = 0; pass < 12; pass++) {
+      const fb = body.bounds;
+      let lift = 0;
+      for (const b of this.blocks) {
+        if (b.destroyed) continue;
+        const bb = b.body.bounds;
+        const overlaps =
+          fb.max.x > bb.min.x && fb.min.x < bb.max.x && fb.max.y > bb.min.y && fb.min.y < bb.max.y;
+        if (overlaps) lift = Math.max(lift, fb.max.y - bb.min.y);
+      }
+      if (lift <= 0.5) break;
+      this.matter.body.setPosition(body, {
+        x: body.position.x,
+        y: body.position.y - lift - 2,
+      });
+      this.matter.body.setVelocity(body, { x: 0, y: 0 });
+    }
   }
 
   private createFighter(id: 1 | 2, x: number, y: number, weaponId: WeaponId): Fighter {
@@ -1357,7 +1391,11 @@ export class ArenaScene extends Phaser.Scene {
     if (!pickup || pickup.destroyed) return;
     const fighter = this.getFighterByBody(other);
     if (!fighter || fighter.dead) return;
+    this.collectPickup(pickup, fighter);
+  }
 
+  private collectPickup(pickup: PickupEntity, fighter: Fighter): void {
+    if (pickup.destroyed || fighter.dead) return;
     pickup.destroyed = true;
     sound.pickup();
     if (pickup.type === 'shield') {
@@ -1373,7 +1411,7 @@ export class ArenaScene extends Phaser.Scene {
       fighter.hpGhost = Math.max(fighter.hpGhost, fighter.hp);
       this.spawnBurst(pickup.sprite.x, pickup.sprite.y, 0x2ad943, 8);
     }
-    this.bodyToPickup.delete(pickupBody.id);
+    this.bodyToPickup.delete((pickup.sprite.body as MatterJS.BodyType).id);
     pickup.sprite.destroy();
   }
 
@@ -2469,7 +2507,11 @@ export class ArenaScene extends Phaser.Scene {
     f.shadowSprite.setPosition(bx + 5, by + 6).setAngle(bAngle);
 
     // 360-degree upright weapon rotation aligned 1:1 with aimAngle
-    f.weaponSprite.setPosition(bx, by);
+    const hold = WEAPON_ICON_HOLD[f.weaponId] ?? 0;
+    f.weaponSprite.setPosition(
+      bx + Math.cos(f.aimAngle) * hold,
+      by + Math.sin(f.aimAngle) * hold
+    );
     f.weaponSprite.setFlipX(false);
     f.weaponSprite.setFlipY(Math.cos(f.aimAngle) < 0);
     f.weaponSprite.setRotation(f.aimAngle);
@@ -3227,10 +3269,27 @@ export class ArenaScene extends Phaser.Scene {
             ? 'pickup_energy'
             : 'pickup_medkit';
       const intactBlocks = this.blocks.filter((b) => !b.destroyed);
+      // Never drop a pickup on top of a fighter: it would sit over their face
+      // (pickups draw above fighters) and can wedge without ever colliding.
+      const clear = (candidate: number): boolean =>
+        [this.p1, this.p2].every(
+          (f) => Math.abs(f.body.position.x - candidate) > 110 || f.dead
+        );
       let x = GAME_WIDTH / 2 + Phaser.Math.Between(-150, 150);
       if (intactBlocks.length > 0 && Math.random() < 0.8) {
-        const chosen = intactBlocks[Math.floor(Math.random() * intactBlocks.length)];
-        x = Math.max(64, Math.min(GAME_WIDTH - 64, chosen.sprite.x + Phaser.Math.Between(-18, 18)));
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const chosen = intactBlocks[Math.floor(Math.random() * intactBlocks.length)];
+          const candidate = Math.max(
+            64,
+            Math.min(GAME_WIDTH - 64, chosen.sprite.x + Phaser.Math.Between(-18, 18))
+          );
+          if (clear(candidate)) {
+            x = candidate;
+            break;
+          }
+        }
+      } else if (!clear(x)) {
+        x = x < GAME_WIDTH / 2 ? GAME_WIDTH - 120 : 120;
       }
       const pickupShape =
         type === 'medkit'
@@ -3276,6 +3335,19 @@ export class ArenaScene extends Phaser.Scene {
           pBody.angularVelocity * 0.84 - pBody.angle * 0.075
         );
       }
+      // Safety net: a pickup that spawns/lands overlapping a fighter without a
+      // fresh collisionstart pair should still be collected (and stop covering
+      // the fighter's face).
+      for (const f of [this.p1, this.p2]) {
+        if (pk.destroyed || f.dead) continue;
+        const pb = pBody.bounds;
+        const fb = f.body.bounds;
+        const overlaps =
+          pb.max.x > fb.min.x && pb.min.x < fb.max.x && pb.max.y > fb.min.y && pb.min.y < fb.max.y;
+        if (overlaps) this.collectPickup(pk, f);
+      }
+      if (pk.destroyed) continue;
+
       pk.ttlMs -= dtMs;
       if (pk.ttlMs <= 0 || pk.sprite.y > GAME_HEIGHT + 80) {
         pk.destroyed = true;
@@ -3514,7 +3586,8 @@ export class ArenaScene extends Phaser.Scene {
           ? COLORS.P2_SCORE_HEX
           : '#ffffff';
 
-    createPixelText(this, GAME_WIDTH / 2, 74, bannerLine, {
+    // Keep the KO banner in open air below the HUD row / arena badge.
+    createPixelText(this, GAME_WIDTH / 2, GAME_HEIGHT * 0.42, bannerLine, {
       fontSize: 46,
       color: bannerColor,
       shadowOffset: 4,

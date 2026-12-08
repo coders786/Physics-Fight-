@@ -110,9 +110,16 @@ export function createViewportBackdrop(
 
     back.clear();
 
-    // 1. Sky across the whole viewport
+    // 1. Sky across the whole viewport. Tall/narrow windows expose a lot of
+    // sky above the stage, so darken it towards the zenith instead of leaving
+    // a flat teal wall.
     back.fillStyle(COLORS.SKY, 1);
     back.fillRect(left, top, width, height);
+    if (top < -40) {
+      const zenith = Math.min(top, -40);
+      back.fillGradientStyle(COLORS.SKY, COLORS.SKY, 0x2c726d, 0x2c726d, 1, 1, 0, 0);
+      back.fillRect(left, zenith, width, Math.max(0, -40 - zenith));
+    }
 
     // 2. Repeating skyline silhouette (the 1280-wide pattern tiles seamlessly)
     back.fillStyle(COLORS.SKYLINE, 1);
@@ -141,8 +148,12 @@ export function createViewportBackdrop(
         back.fillRect(left, band.y, width, band.h);
       }
       // Underground fades into depth instead of ending in a flat black band.
+      // The visible soil is a fixed slab depth so a very tall window sees the
+      // plateau drop into darkness rather than an enormous grey wall of earth.
       const rockTop = groundTop + GROUND_HEIGHT;
+      const rockSlab = rockTop + 170;
       if (bottom > rockTop) {
+        const bandBottom = Math.min(bottom, rockSlab);
         back.fillGradientStyle(
           COLORS.BEDROCK_BASE,
           COLORS.BEDROCK_BASE,
@@ -153,10 +164,14 @@ export function createViewportBackdrop(
           1,
           1
         );
-        back.fillRect(left, rockTop, width, bottom - rockTop);
+        back.fillRect(left, rockTop, width, bandBottom - rockTop);
+        if (bottom > rockSlab) {
+          back.fillStyle(0x0a0d0f, 1);
+          back.fillRect(left, rockSlab, width, bottom - rockSlab);
+        }
 
         // Deterministic rock speckles so the cut-away reads as earth, not void.
-        const rockH = bottom - rockTop;
+        const rockH = bandBottom - rockTop;
         for (let gx = Math.floor(left / 22) * 22; gx < right; gx += 22) {
           const seed = Math.abs((gx * 2654435761) % 97);
           const depth = rockTop + 8 + (seed % Math.max(1, Math.floor(rockH - 14)));
@@ -166,18 +181,23 @@ export function createViewportBackdrop(
         }
         // Faint horizontal bedding lines
         back.fillStyle(0x0a0c0e, 0.6);
-        for (let ly = rockTop + 22; ly < bottom; ly += 34) {
+        for (let ly = rockTop + 22; ly < bandBottom; ly += 34) {
           back.fillRect(left, ly, width, 2);
         }
       }
     } else {
-      // 3b. Void: darkness eases in from the abyss line to the bottom of the view.
-      const fadeTop = voidTop - 90;
-      const voidBottom = Math.max(bottom, GAME_HEIGHT + 40);
-      back.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0, 0, 0.95, 0.95);
-      back.fillRect(left, fadeTop, width, voidBottom - fadeTop);
+      // 3b. Pit: the sky must stop at the arena's lower edge, otherwise the
+      // abyss reads as extra floor. Darkness ramps fast and goes solid.
+      const fadeTop = Math.min(GAME_HEIGHT - 60, voidTop);
+      const solidTop = GAME_HEIGHT + 150;
+      const voidBottom = Math.max(bottom, solidTop) + 4;
+      back.fillGradientStyle(0x0a1413, 0x0a1413, 0x030606, 0x030606, 0.6, 0.6, 1, 1);
+      back.fillRect(left, fadeTop, width, Math.max(8, solidTop - fadeTop));
       back.fillStyle(0x030606, 1);
-      back.fillRect(left, voidBottom, width, Math.max(0, bottom - voidBottom) + 4);
+      back.fillRect(left, solidTop, width, Math.max(0, voidBottom - solidTop));
+      // Thin lip so the drop has an edge instead of a gradient smear.
+      back.fillStyle(0x0d1a18, 1);
+      back.fillRect(left, fadeTop, width, 3);
     }
 
     if (front) {
