@@ -102,8 +102,9 @@ and `discharge > idleRegen` for every weapon (no infinite ammo).
 Every weapon sprite is hand-placed pixel art, not vector shapes: each one is a
 character grid in `src/game/textures.ts` (`WEAPONS` table) rendered by
 `drawPixelSprite()` at 2 design px per art pixel, with an automatic 1-pixel
-black outline. Silhouettes are chosen to be readable at gameplay size
-(~30-60 px wide, held at `0.78` scale):
+black outline. Empty padding is trimmed off every grid when the texture is
+built, so the sprite *is* the art and its barrel length can be measured exactly.
+Silhouettes are chosen to be readable at gameplay size (~30-90 px wide):
 
 | Weapon | Silhouette |
 | --- | --- |
@@ -120,5 +121,21 @@ black outline. Silhouettes are chosen to be readable at gameplay size
 | Rocket Launcher | Fat tube, hazard bands, conical warhead |
 | Crystal Staff | Wooden shaft ending in a floating cyan shard |
 
-The held sprite is drawn 9 px along the aim direction (13-14 px for compact
-kit) and 6 px lower, so the barrel never paints over the fighter's visor.
+### How a weapon is held
+
+Each weapon has a **grip** (`WEAPON_HOLD` in `ArenaScene.ts`) expressed as a
+fraction of its own sprite, and the sprite's origin is pinned to that grip. The
+grip is then placed at the fighter's hands — the back of the weapon sits just
+inside the cube's edge, out along the aim direction — so the barrel extends
+forward from the cube instead of the sprite being centred on (and half hidden
+by) it.
+
+- Guns use the full `0.85` scale; the compact items (piano, boulder, plasma,
+  cage) are drawn at `0.60-0.66` and pushed out a little further so they read as
+  carried objects rather than a second cube.
+- The hands hang 14 px to the side of the aim line, growing to 26 px as the aim
+  goes vertical, so a rifle aimed at the ceiling is held beside the face rather
+  than over the visor.
+- Muzzle flashes are drawn at the true barrel tip (grip + remaining sprite
+  width); projectiles still spawn 26 px from the body centre so a round can
+  never appear on the far side of a wall hugging the fighter.

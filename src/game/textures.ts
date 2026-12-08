@@ -134,6 +134,14 @@ function drawPlayerIcon(
   ctx.fillRect(Math.round(w * 0.61), eyeY, eyeW, eyeH);
 }
 
+/**
+ * Rendered size (in game pixels) of each held weapon texture.
+ *
+ * Filled in by `ensureGameTextures()` after the pixel grids are trimmed, so the
+ * scene can work out where the barrel actually ends.
+ */
+export const WEAPON_ART: Record<string, { w: number; h: number }> = {};
+
 export function ensureGameTextures(scene: Phaser.Scene): void {
   // Player square bodies (eyes drawn dynamically for blinking/squinting/KO)
   makeCanvas(scene, 'player1_body', PLAYER_SIZE, PLAYER_SIZE, (ctx, w, h) => {
@@ -461,9 +469,34 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
 
   for (const weapon of WEAPONS) {
     const cell = 2;
+    // Trim the empty padding off each grid so the texture *is* the art. That
+    // keeps the sprite's grip/barrel measurements exact, which is what the
+    // fighter's hand placement and muzzle offsets are derived from.
     const cols = weapon.rows.reduce((max, row) => Math.max(max, row.length), 0);
-    makeCanvas(scene, `weapon_${weapon.id}`, cols * cell, weapon.rows.length * cell, (ctx) => {
-      drawPixelSprite(ctx, weapon.rows, weapon.palette, cell);
+    let minX = cols;
+    let minY = weapon.rows.length;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < weapon.rows.length; y++) {
+      for (let x = 0; x < weapon.rows[y].length; x++) {
+        if (weapon.rows[y][x] === '.') continue;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (maxX < 0) continue;
+    // One cell of bleed all round so the generated outline is never clipped.
+    minX = Math.max(0, minX - 1);
+    minY = Math.max(0, minY - 1);
+    maxX = Math.min(cols - 1, maxX + 1);
+    maxY = Math.min(weapon.rows.length - 1, maxY + 1);
+    const artW = (maxX - minX + 1) * cell;
+    const artH = (maxY - minY + 1) * cell;
+    WEAPON_ART[weapon.id] = { w: artW, h: artH };
+    makeCanvas(scene, `weapon_${weapon.id}`, artW, artH, (ctx) => {
+      drawPixelSprite(ctx, weapon.rows, weapon.palette, cell, -minX * cell, -minY * cell);
     });
   }
 

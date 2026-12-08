@@ -59,7 +59,7 @@ import {
   WindState,
 } from '../rules';
 import { playShutterReveal, transitionWithShutter } from '../shutter';
-import { ensureGameTextures } from '../textures';
+import { ensureGameTextures, WEAPON_ART } from '../textures';
 
 const PARTICLE_POOL_SIZE = 96;
 const FLAME_POOL_SIZE = 40;
@@ -72,14 +72,37 @@ interface ArenaSceneData {
   shutterReveal?: boolean;
 }
 
-// Compact (near-square) weapon icons would otherwise sit dead-centre on the
-// fighter's face; nudge them out along the aim direction so they read as held.
-const WEAPON_ICON_HOLD: Partial<Record<WeaponId, number>> = {
-  cage: 13,
-  boulder: 14,
-  plasma: 13,
-  piano: 12,
+// Held weapons are drawn pivoted on their *grip*, so the sprite extends forward
+// from the fighter's hands instead of being centred on (and half swallowed by)
+// the cube. Values are fractions of the trimmed sprite; compact weapons get
+// their own scale/rear so a piano is not the size of a fighter.
+interface WeaponHold {
+  x: number;
+  y: number;
+  scale?: number;
+  rear?: number;
+}
+
+const WEAPON_HOLD_SCALE = 0.85;
+const WEAPON_HOLD: Record<WeaponId, WeaponHold> = {
+  handgun: { x: 0.32, y: 0.62 },
+  smg: { x: 0.24, y: 0.6 },
+  sniper: { x: 0.26, y: 0.5 },
+  flamethrower: { x: 0.29, y: 0.55 },
+  plasma: { x: 0.5, y: 0.78, scale: 0.62, rear: 13 },
+  boulder: { x: 0.34, y: 0.82, scale: 0.64, rear: 13 },
+  piano: { x: 0.24, y: 0.72, scale: 0.6, rear: 13 },
+  cage: { x: 0.5, y: 0.88, scale: 0.66, rear: 13 },
+  jet: { x: 0.3, y: 0.6 },
+  laser: { x: 0.16, y: 0.6 },
+  rocket: { x: 0.15, y: 0.6 },
+  staff: { x: 0.15, y: 0.55 },
 };
+
+/** Distance from the cube's centre to the back end of a held weapon, and how low
+ * the hands hang below the arm line. */
+const WEAPON_HAND_REAR = 6;
+const WEAPON_HAND_DROP = 14;
 
 interface TerrainBlock {
   sprite: Phaser.Physics.Matter.Image;
@@ -852,7 +875,12 @@ export class ArenaScene extends Phaser.Scene {
     // Resist edge-rolling spin explosions while allowing subtle physical hit tilt
     this.matter.body.setInertia(body, body.inertia * 2.4);
 
-    const weaponSprite = this.add.image(x, y, `weapon_${weaponId}`).setScale(0.78).setDepth(18);
+    const hold = WEAPON_HOLD[weaponId];
+    const weaponSprite = this.add
+      .image(x, y, `weapon_${weaponId}`)
+      .setOrigin(hold.x, hold.y)
+      .setScale(hold.scale ?? WEAPON_HOLD_SCALE)
+      .setDepth(18);
     const eyesSprite = this.add
       .image(x, y - 12, 'eyes_normal')
       .setScale(0.6)
@@ -2636,16 +2664,12 @@ export class ArenaScene extends Phaser.Scene {
     const bAngle = f.bodySprite.angle;
     f.shadowSprite.setPosition(bx + 5, by + 6).setAngle(bAngle);
 
-    // 360-degree upright weapon rotation aligned 1:1 with aimAngle
-    // The weapon sits in the fighter's hands: pushed out along the aim
-    // direction, and dropped a few pixels perpendicular to it so the barrel
-    // never paints over the visor.
-    const hold = WEAPON_ICON_HOLD[f.weaponId] ?? 9;
-    const handDrop = 6;
-    f.weaponSprite.setPosition(
-      bx + Math.cos(f.aimAngle) * hold,
-      by + Math.sin(f.aimAngle) * hold + handDrop
-    );
+    // 360-degree upright weapon rotation aligned 1:1 with aimAngle.
+    // The sprite is pivoted on its grip, so it just has to be placed where the
+    // hands are: out along the aim direction and a little low, perpendicular to
+    // it, so the barrel never paints over the visor.
+    const hands = this.weaponHandPoint(f);
+    f.weaponSprite.setPosition(hands.x, hands.y);
     f.weaponSprite.setFlipX(false);
     f.weaponSprite.setFlipY(Math.cos(f.aimAngle) < 0);
     f.weaponSprite.setRotation(f.aimAngle);
@@ -2688,6 +2712,41 @@ export class ArenaScene extends Phaser.Scene {
     } else if (f.cageOverlay.visible) {
       f.cageOverlay.setVisible(false);
     }
+  }
+
+  /** Where the fighter's hands (and therefore the held weapon's grip) sit. */
+  private weaponHandPoint(f: Fighter): { x: number; y: number; dirX: number; dirY: number } {
+    const dirX = Math.cos(f.aimAngle);
+    const dirY = Math.sin(f.aimAngle);
+    // Perpendicular to the aim, pointing "down" so the hand hangs below the arm.
+    const perpX = -dirY;
+    const perpY = dirX;
+    // Anchor the *back* of the weapon just inside the cube, so short pistols and
+    // fat orbs get pushed out as far as long rifles do.
+    const hold = WEAPON_HOLD[f.weaponId];
+    const drawn = this.weaponDrawnWidth(f.weaponId);
+    const out = (hold.rear ?? WEAPON_HAND_REAR) + hold.x * drawn;
+    // Sideways clearance grows as the aim goes vertical, so a rifle aimed at the
+    // ceiling is held beside the face instead of painting over the visor.
+    const drop = WEAPON_HAND_DROP + Math.abs(dirY) * 12;
+    return {
+      x: f.bodySprite.x + dirX * out + perpX * drop,
+      y: f.bodySprite.y + dirY * out + perpY * drop,
+      dirX,
+      dirY,
+    };
+  }
+
+  /** On-screen length of a weapon sprite, in game pixels. */
+  private weaponDrawnWidth(id: WeaponId): number {
+    const hold = WEAPON_HOLD[id];
+    return (WEAPON_ART[id]?.w ?? 44) * (hold.scale ?? WEAPON_HOLD_SCALE);
+  }
+
+  /** Distance from the hands to the muzzle, i.e. how far the barrel reaches. */
+  private weaponBarrelLength(f: Fighter): number {
+    const hold = WEAPON_HOLD[f.weaponId];
+    return Math.max(8, this.weaponDrawnWidth(f.weaponId) * (1 - hold.x));
   }
 
   /** The opponent, or null when there is nobody left alive to hunt. */
@@ -2911,8 +2970,15 @@ export class ArenaScene extends Phaser.Scene {
     const body = f.body;
     const dirX = Math.cos(f.aimAngle);
     const dirY = Math.sin(f.aimAngle);
+    // Projectiles still leave from just outside the cube's own hitbox (so a
+    // round can never spawn on the far side of a wall hugging the fighter),
+    // while the flash itself is drawn at the real muzzle of the sprite.
+    const hands = this.weaponHandPoint(f);
+    const barrel = this.weaponBarrelLength(f);
     const muzzleX = f.bodySprite.x + dirX * 26;
     const muzzleY = f.bodySprite.y + dirY * 26;
+    const flashX = hands.x + dirX * barrel;
+    const flashY = hands.y + dirY * barrel;
     const beamStartX = f.bodySprite.x + dirX * 10;
     const beamStartY = f.bodySprite.y + dirY * 10;
     const lobLift = Math.abs(dirY) < 0.35 ? -2.4 : 0;
@@ -2935,7 +3001,7 @@ export class ArenaScene extends Phaser.Scene {
       case 'burst': {
         // Duelist Sidearm: one trigger pull = three pinpoint rounds.
         sound.shotLight();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 10);
+        this.triggerMuzzleFlash(f, flashX, flashY, 0xffe442, 10);
         const perRound = spec.damage / 3;
         for (let i = 0; i < 3; i++) {
           const roundAngle = f.aimAngle + (i - 1) * 0.014;
@@ -2965,7 +3031,7 @@ export class ArenaScene extends Phaser.Scene {
       case 'spray': {
         // Rattle SMG: cheap rounds, accuracy falls apart while you hold fire.
         sound.shotLight();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 8);
+        this.triggerMuzzleFlash(f, flashX, flashY, 0xffe442, 8);
         const bloomRad = 0.018 + f.bloom * 0.2;
         const sprayAngle = f.aimAngle + Phaser.Math.FloatBetween(-bloomRad, bloomRad);
         f.bloom = Math.min(1, f.bloom + 0.17);
@@ -2993,7 +3059,7 @@ export class ArenaScene extends Phaser.Scene {
       case 'rail': {
         // Rail Sniper: hypervelocity slug that drills through cover and a body.
         sound.shotHeavy();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffe442, 15);
+        this.triggerMuzzleFlash(f, flashX, flashY, 0xffe442, 15);
         this.spawnProjectile(f, 'sniper', muzzleX, muzzleY, dirX * 30, dirY * 30, {
           tex: 'proj_sniper',
           w: 30,
@@ -3126,7 +3192,7 @@ export class ArenaScene extends Phaser.Scene {
       // --------------------------------------------------------------- rocket
       case 'rocket': {
         sound.shotHeavy();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, 0xffaa22, 15);
+        this.triggerMuzzleFlash(f, flashX, flashY, 0xffaa22, 15);
         this.spawnProjectile(f, 'rocket', muzzleX, muzzleY, dirX * 12.5, dirY * 12.5, {
           tex: 'proj_rocket',
           w: 32,
@@ -3160,7 +3226,7 @@ export class ArenaScene extends Phaser.Scene {
       case 'homing': {
         // Crystal Staff: slow crystal that hunts the opponent down.
         sound.laser();
-        this.triggerMuzzleFlash(f, muzzleX, muzzleY, COLORS.SHIELD_CYAN, 12);
+        this.triggerMuzzleFlash(f, flashX, flashY, COLORS.SHIELD_CYAN, 12);
         this.spawnProjectile(f, 'staff', muzzleX, muzzleY, dirX * 9.2, dirY * 9.2, {
           tex: 'proj_crystal',
           w: 22,
