@@ -78,11 +78,16 @@ function drawPixelSprite(
   }
 
   // Pass 2: the art itself, one flat colour per pixel (no gradients).
+  //
+  // `#` means "the dark outline colour" and needs no palette entry. It used to
+  // fall through to transparent, which punched see-through holes through every
+  // gun's frame, trigger and shading - the art looked like a loose sketch of a
+  // weapon with the sky poking through it.
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const ch = at(x, y);
       if (ch === '.') continue;
-      const color = palette[ch];
+      const color = palette[ch] ?? (ch === '#' ? '#05070a' : undefined);
       if (!color) continue;
       ctx.fillStyle = color;
       ctx.fillRect(offsetX + x * cell, offsetY + y * cell, cell, cell);
@@ -606,19 +611,29 @@ export function ensureGameTextures(scene: Phaser.Scene): void {
     ctx.fillRect(2, 2, 8, 3);
   });
 
-  makeCanvas(scene, 'proj_rocket', 30, 14, (ctx) => {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 2, 24, 10);
-    ctx.beginPath();
-    ctx.moveTo(22, 0);
-    ctx.lineTo(30, 7);
-    ctx.lineTo(22, 14);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(2, 4, 18, 6);
-    ctx.fillStyle = '#ef3232';
-    ctx.fillRect(18, 4, 8, 6);
+  // Rocket round: a rocket. Banded body, red nose cone, swept fins and a lit
+  // exhaust plume, all on the same pixel grid as the held weapons.
+  const rocketCell = 2;
+  const rocketRows = [
+    '................',
+    '..dd.......a....',
+    '..ddd......aa...',
+    'bbb.mllalmmaaa..',
+    'ccbbmmmammmaaaaa',
+    'bbb.dddadddaaa..',
+    '..ddd......aa...',
+    '..dd.......a....',
+    '................',
+  ];
+  makeCanvas(scene, 'proj_rocket', (16 + 2) * rocketCell, (9 + 2) * rocketCell, (ctx) => {
+    drawPixelSprite(
+      ctx,
+      rocketRows,
+      { d: '#2b3138', m: '#c6ced6', l: '#ffffff', a: '#ef3232', b: '#ffb03a', c: '#ffe9a8' },
+      rocketCell,
+      rocketCell,
+      rocketCell
+    );
   });
 
   // Oversized Grand Piano rigid body (~1.6x block size)

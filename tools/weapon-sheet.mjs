@@ -57,7 +57,7 @@ const dataUrl = await page.evaluate((weapons) => {
   const rows = Math.ceil(weapons.length / cols);
   const titleH = 138;
   const W = PAD + cols * CARD_W + PAD;
-  const H = titleH + rows * CARD_H + PAD;
+  const H = titleH + rows * CARD_H + PAD + 150;
   const cv = document.createElement('canvas');
   cv.width = W * 1.5;
   cv.height = H * 1.5;
@@ -132,9 +132,37 @@ const dataUrl = await page.evaluate((weapons) => {
     ctx.fillText(`${w.damage} damage   -   ${w.cost} energy   -   ${w.drawnWidth} px, ${(w.drawnWidth / 48).toFixed(2)}x the cube`, tx, ty + 24);
   });
 
+  // --- what the rounds look like -------------------------------------------------
+  const rounds = [
+    { tex: 'proj_rocket', label: 'Rocket', scale: 2 },
+    { tex: 'proj_plasma', label: 'Plasma', scale: 2 },
+    { tex: 'proj_crystal', label: 'Crystal', scale: 2 },
+    { tex: 'proj_boulder', label: 'Boulder', scale: 2 },
+    { tex: 'proj_cage', label: 'Cage', scale: 2 },
+    { tex: 'proj_sniper', label: 'Rail slug', scale: 2 },
+    { tex: 'proj_handgun', label: 'Slug', scale: 2 },
+    { tex: 'proj_smg', label: 'SMG round', scale: 2 },
+  ];
+  const stripY = H - 104;
+  ctx.fillStyle = '#54e0cf';
+  ctx.font = 'bold 17px sans-serif';
+  ctx.fillText('ROUNDS IN FLIGHT', PAD, stripY);
+  let sx = PAD;
+  for (const r of rounds) {
+    const tex = ff.textures.get(r.tex);
+    if (!tex || tex.key === '__MISSING') continue;
+    const img = tex.getSourceImage();
+    const sc = Math.min(1, 44 / img.height); // every round drawn at the same 44 px height
+    ctx.drawImage(img, sx, stripY + 14, img.width * sc, img.height * sc);
+    ctx.fillStyle = '#8fb3b0';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(r.label, sx, stripY + 74);
+    sx += Math.max(120, img.width * sc + 42);
+  }
+
   ctx.fillStyle = '#5c7b7d';
   ctx.font = '14px sans-serif';
-  ctx.fillText('Held weapons pivot on their grip just outside the cube, so the barrel reaches forward instead of the sprite covering the fighter.', PAD, H - 10);
+  ctx.fillText('Held weapons pivot on their grip just outside the cube, so the barrel reaches forward instead of the sprite covering the fighter.', PAD, H - 12);
 
   return cv.toDataURL('image/png');
 }, weapons);

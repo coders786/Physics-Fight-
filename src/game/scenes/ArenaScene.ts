@@ -3397,12 +3397,14 @@ export class ArenaScene extends Phaser.Scene {
         this.triggerMuzzleFlash(f, flashX, flashY, 0xffaa22, 15);
         this.spawnProjectile(f, 'rocket', muzzleX, muzzleY, dirX * 12.5, dirY * 12.5, {
           tex: 'proj_rocket',
-          w: 32,
-          h: 13,
-          bodyW: 28,
-          bodyH: 10,
+          w: 36,
+          h: 22,
+          bodyW: 30,
+          bodyH: 16,
           restitution: 0,
-          gravityScale: 0.16,
+          // A rocket is under thrust: it flies down the line you aimed, instead
+          // of arcing into the floor like a thrown arrow.
+          gravityScale: 0,
           ttlMs: 4000,
         });
         // Rocket kick: fire at the floor to launch yourself.

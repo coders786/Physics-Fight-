@@ -147,7 +147,10 @@ and `discharge > idleRegen` for every weapon (no infinite ammo).
 Every weapon sprite is hand-placed pixel art, not vector shapes: each one is a
 character grid in `src/game/textures.ts` (`WEAPONS` table) rendered by
 `drawPixelSprite()` at 2 design px per art pixel, with an automatic 1-pixel
-black outline. Empty padding is trimmed off every grid when the texture is
+black outline. In those grids `#` means "the dark outline colour" and `.` means
+empty — `#` used to be skipped entirely, which punched see-through holes through
+every trigger, frame and shadow, so the guns read as loose sketches with the sky
+showing through them. Empty padding is trimmed off every grid when the texture is
 built, so the sprite *is* the art and its barrel length can be measured exactly.
 Silhouettes are chosen to be readable at gameplay size (~50-105 px wide):
 
@@ -163,7 +166,7 @@ Silhouettes are chosen to be readable at gameplay size (~50-105 px wide):
 | Cage Launcher | Frame rails with a barred cage seated on top |
 | Jet Arrow | Dart body, swept fins, cyan thruster at the tail |
 | Laser Cannon | Coil rings along a barrel, bright emitter lens |
-| Rocket Launcher | Fat tube, hazard bands, conical warhead |
+| Rocket Launcher | Fat tube, hazard bands, conical warhead; its round is a pixel-art rocket (red nose, swept fins, exhaust) under thrust, so it flies dead level |
 | Crystal Staff | Wooden shaft ending in a floating cyan shard |
 
 ### How a weapon is held
@@ -192,7 +195,8 @@ it.
   Every length is 1.08x - 2.17x the 48 px cube, and the blades are lit with
   lighter mid-tones so they read against the teal sky and the wooden cover. `tools/weapon-sheet.mjs`
   regenerates `img/weapons-sheet.png`, a contact sheet of the whole arsenal at
-  in-game proportions (run it against a live `npm run dev`).
+  in-game proportions plus a strip of the rounds in flight (run it against a
+  live `npm run dev`).
 
   ![The arsenal](img/weapons-sheet.png)
 
