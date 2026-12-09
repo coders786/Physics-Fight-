@@ -320,14 +320,16 @@ export class Fighter {
     if (intent.jumpPressed) this.jumpBufferSteps = P.JUMP_BUFFER_STEPS;
 
     // ---- Dash --------------------------------------------------------
+    /**
+     * The dash starts on the press tick and that tick COUNTS as step 1 of 9.
+     * `_startDash` writes the first step's velocity; `_updateDash` then handles
+     * the remaining eight. Decrementing on the press tick as well would apply
+     * dash velocity for only eight steps (120 px instead of 135).
+     */
     const wantsDash = intent.dashPressed && this.dashCooldownSteps <= 0 && !this.dashActive;
-    if (wantsDash) this._startDash(intent, tick);
-
-    // ---- Horizontal movement ----------------------------------------
-    // During a dash the dash owns velocity; otherwise the controller drives it.
-    // `dashActive` is authoritative: it stays true through the exit step so the
-    // controller cannot overwrite the exit momentum.
-    if (this.dashActive) {
+    if (wantsDash) {
+      this._startDash(intent, tick);
+    } else if (this.dashActive) {
       this._updateDash(v, P, intent);
     } else {
       this._applyHorizontal(intent, v, P);
