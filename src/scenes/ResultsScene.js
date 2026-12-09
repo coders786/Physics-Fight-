@@ -1,7 +1,7 @@
 import Phaser from 'phaser';
 import { SCENE_KEYS, PALETTE, WORLD, DEPTH, FONTS, PLAYER_ACCENTS } from '../config/gameConfig.js';
 import { matchState, getWinScore } from '../config/matchConfig.js';
-import { ShutterTransition } from '../ui/ShutterTransition.js';
+import { ShutterTransition } from '../ui/Shutters.js';
 
 /**
  * RESULTS SCENE — match winner showcase + REMATCH / MENU.

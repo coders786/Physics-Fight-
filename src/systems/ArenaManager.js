@@ -37,6 +37,11 @@ export class ArenaManager {
     return getArenaDef(id);
   }
 
+  /** All arena definitions, in declaration order (dev overlay arena jump). */
+  definitions() {
+    return ARENA_DEFINITIONS;
+  }
+
   /** Peek without consuming (used for the pre-load placard). */
   peekDef() {
     return this._currentDef ?? getArenaDef(ARENA_DEFINITIONS[0].id);

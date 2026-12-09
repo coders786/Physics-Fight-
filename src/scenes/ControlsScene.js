@@ -1,7 +1,7 @@
 import Phaser from 'phaser';
 import { SCENE_KEYS, PALETTE, WORLD, DEPTH, FONTS, PLAYER_ACCENTS } from '../config/gameConfig.js';
 import { ACTIONS, DEFAULT_BINDINGS, getBindings, setBinding, resetBindings, persistBindings, findBindingConflict, codeToLabel, BINDABLE_CODE, isModifierCode,  } from '../config/controlsConfig.js';
-import { ShutterTransition } from '../ui/ShutterTransition.js';
+import { ShutterTransition } from '../ui/Shutters.js';
 
 /**
  * CONTROLS SCENE — symmetrical P1/P2 keycap boards with click-to-rebind.

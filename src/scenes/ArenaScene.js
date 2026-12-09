@@ -15,6 +15,9 @@ import { RoundManager, ROUND_STATE } from '../systems/RoundManager.js';
 import { Fighter } from '../entities/Fighter.js';
 import { HUD } from '../ui/HUD.js';
 import { ResultBanner } from '../ui/ResultBanner.js';
+import { DevOverlay } from '../ui/DevOverlay.js';
+import { OffScreenIndicator } from '../ui/OffScreenIndicator.js';
+import { GhostKeycaps } from '../ui/GhostKeycaps.js';
 
 /**
  * ARENA SCENE — authoritative gameplay host.
@@ -135,6 +138,16 @@ export class ArenaScene extends Phaser.Scene {
 
     this._round.onMatchOver((state) => this._goToResults(state));
 
+    // Round 1 only: hover the jump keycap over each fighter for 4s.
+    this._round.onStateChange((state) => {
+      if (state === ROUND_STATE.COMBAT && this._round.roundNumber === 1) {
+        this._ghostKeycaps?.show();
+      }
+      if (state !== ROUND_STATE.COMBAT) {
+        this._ghostKeycaps?.hide();
+      }
+    });
+
     this._hud.onPauseChange((paused) => {
       if (paused) this._physics.pause();
       else this._physics.resume();
@@ -158,6 +171,27 @@ export class ArenaScene extends Phaser.Scene {
         }
       }
     });
+
+    // Smash-style edge arrows keep a fighter trackable once they fall past the
+    // frame but have not yet crossed KILL_Y.
+    this._offScreen = new OffScreenIndicator(this);
+
+    // Round 1 of every match teaches the jump key by hovering it over each
+    // fighter for 4s (Mario 1-1: teach with layout, not text).
+    this._ghostKeycaps = new GhostKeycaps(this);
+
+    // Developer overlay + debug hotkeys (spec 1.10). Constructed only in dev
+    // builds; Vite removes the branch and the DevOverlay module from production.
+    if (import.meta.env.DEV) {
+      this._devOverlay = new DevOverlay(this, {
+        physics: this._physics,
+        round: this._round,
+        arena: this._arena,
+        combat: this._combat,
+        fighters: this._fighters,
+        effects: this._effects,
+      });
+    }
 
     // Particle/weapon visual sync happens on render frames (not fixed ticks).
     this._frameAccum = 0;
@@ -203,7 +237,9 @@ export class ArenaScene extends Phaser.Scene {
     // previous round must be gone, and nothing from the new arena exists yet.
     this._arena.clear();
     this._physics.assertClean();
-    const instance = this._arena.loadNext();
+    // The dev overlay can request a specific arena (keys 1..0).
+    const debugArenaId = this._round?._debugArenaId ?? null;
+    const instance = debugArenaId ? this._arena.load(debugArenaId) : this._arena.loadNext();
     const weaponDef = this._weapons.nextRoundWeapon();
 
     instance.spawnPoints = instance.spawnPoints ?? {};
@@ -270,6 +306,9 @@ export class ArenaScene extends Phaser.Scene {
       });
     }
     this._banner?.update?.(dt);
+    this._offScreen?.update(this._fighters);
+    this._ghostKeycaps?.update(this._fighters, dt);
+    this._devOverlay?.update(dt);
   }
 
   /* ------------------------------------------------------------------ */
@@ -309,6 +348,9 @@ export class ArenaScene extends Phaser.Scene {
     this._hud?.destroy();
     this._banner?.destroy();
     this._effects?.destroy();
+    this._offScreen?.destroy();
+    this._ghostKeycaps?.destroy();
+    this._devOverlay?.destroy();
     this._input?.destroy();
     this._physics?.destroy();
     this._staticLayers = [];

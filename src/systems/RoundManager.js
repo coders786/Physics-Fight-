@@ -38,7 +38,8 @@ export class RoundManager {
     this._started = false;
     this._resolvedThisRound = false;
     this._pendingResult = null;
-    this._onStateChange = null;
+    /** @type {Set<Function>} state observers (HUD, dev overlay, later chunks) */
+    this._stateObservers = new Set();
     this._onMatchOver = null;
     this._tickHandler = this._update.bind(this);
     this._advanceAt = Infinity;
@@ -67,8 +68,15 @@ export class RoundManager {
     this._enter(ROUND_STATE.LOADING);
   }
 
+  /**
+   * Observe state transitions. Multiple observers are supported so a later
+   * chunk can subscribe without displacing the HUD's listener.
+   * @returns {() => void} unsubscribe
+   */
   onStateChange(fn) {
-    this._onStateChange = fn;
+    if (typeof fn !== 'function') return () => {};
+    this._stateObservers.add(fn);
+    return () => this._stateObservers.delete(fn);
   }
 
   onMatchOver(fn) {
@@ -84,7 +92,13 @@ export class RoundManager {
     this.state = state;
     this.stateEnteredAt = this.scene.time.now;
     this.stateTimer = 0;
-    this._onStateChange?.(state, prev);
+    for (const fn of [...this._stateObservers]) {
+      try {
+        fn(state, prev);
+      } catch (error) {
+        console.error('[RoundManager] state observer threw:', error);
+      }
+    }
     this._handleStateEnter(state);
   }
 
@@ -220,6 +234,40 @@ export class RoundManager {
     matchState.roundsPlayed += 1;
   }
 
+  /** Live match score, read by the dev overlay. */
+  get score() {
+    return matchState.score;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Debug hooks (dev overlay only; no-ops in production)              */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Jump straight to a specific arena. Used by the dev overlay's 1..0 keys.
+   * Re-enters LOADING so the full round scaffolding (fighters, weapons, HUD)
+   * rebuilds exactly as it would between rounds.
+   */
+  debugLoadArena(arenaId) {
+    this._debugArenaId = arenaId;
+    this._resolvedThisRound = false;
+    this.roundResult = null;
+    this._pendingResult = null;
+    this._enter(ROUND_STATE.LOADING);
+    this._debugArenaId = null;
+  }
+
+  /** Restart the current round in place (F2). */
+  debugRestart() {
+    this._resolvedThisRound = false;
+    this.roundResult = null;
+    this._pendingResult = null;
+    // LOADING increments roundNumber; step it back so a restart does not look
+    // like a new round to the score/HUD.
+    if (this.roundNumber > 0) this.roundNumber -= 1;
+    this._enter(ROUND_STATE.LOADING);
+  }
+
   _afterBlackHold() {
     this._blackHoldCall = null;
     // Reset the round-scoped systems here. The arena itself is torn down by
@@ -286,7 +334,7 @@ export class RoundManager {
     this.scene.events.off('update', this._tickHandler, this);
     this._blackHoldCall?.remove?.();
     this._blackHoldCall = null;
-    this._onStateChange = null;
+    this._stateObservers.clear();
     this._onMatchOver = null;
     this.scene = null;
   }

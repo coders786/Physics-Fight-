@@ -1,7 +1,7 @@
 import Phaser from 'phaser';
 import { DEPTH, WORLD, PALETTE } from '../config/theme.js';
 import { clamp, Easings } from '../utils/MathUtils.js';
-import { ShutterTransition } from '../ui/ShutterTransition.js';
+import { ShutterTransition } from '../ui/Shutters.js';
 
 /**
  * EFFECTS MANAGER — presentation-only. Nothing here mutates gameplay state.

@@ -20,8 +20,12 @@ export const WORLD = Object.freeze({
   GRID_ROWS: 12,
   TILE_SIZE: 58,
   ORIGIN_X: 2,
-  ORIGIN_Y: 12,
-  KILL_Y: 780,
+  /** Grid origin: row 0 starts at y=24 so the top 64px HUD band stays clear. */
+  ORIGIN_Y: 24,
+  /** 120px below the frame — Smash-style blast zone outside the view. */
+  KILL_Y: 840,
+  /** No arena tile may be placed in grid row 0 (this band is HUD-owned). */
+  HUD_SAFE_HEIGHT: 64,
   BOUNDS_LEFT: -180,
   BOUNDS_RIGHT: 1460,
   DEFAULT_WIN_SCORE: 5,

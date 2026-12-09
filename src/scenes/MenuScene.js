@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { SCENE_KEYS, PALETTE, WORLD, DEPTH, FONTS, PLAYER_ACCENTS } from '../config/gameConfig.js';
 import { matchState, getWinScore, setWinScore } from '../config/matchConfig.js';
 import { MainMenu } from '../ui/MainMenu.js';
-import { ShutterTransition } from '../ui/ShutterTransition.js';
+import { ShutterTransition } from '../ui/Shutters.js';
 import { AudioManager } from '../systems/AudioManager.js';
 
 /**

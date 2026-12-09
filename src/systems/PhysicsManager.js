@@ -46,6 +46,8 @@ export class PhysicsManager {
     this._pauseDepth = 0;
     this.profile = {
       lastStepCount: 0,
+      /** Duration of the most recent fixed step, in ms (dev overlay). */
+      lastStepMs: 0,
       totalTicks: 0,
       stepsSkipped: 0,
     };
@@ -133,6 +135,7 @@ export class PhysicsManager {
 
   _runTick() {
     this.tick += 1;
+    const startedAt = performance.now();
     for (const fn of this._onStep) fn(this.tick);
     try {
       this.world.step(PHYSICS_CONFIG.FIXED_STEP_MS);
@@ -143,6 +146,32 @@ export class PhysicsManager {
     for (const fn of this._onAfterStep) fn(this.tick);
     this._applyVelocityClamp();
     this.profile.totalTicks = this.tick;
+    // Real cost of one fixed step, read by the dev overlay (spec 1.10).
+    this.profile.lastStepMs = performance.now() - startedAt;
+  }
+
+  /** Dynamic (non-static) body count — dev overlay / leak reporting. */
+  getDynamicBodyCount() {
+    let count = 0;
+    for (const body of this._bodyRegistry.values()) {
+      if (body && !body.isStatic) count += 1;
+    }
+    return count;
+  }
+
+  /** Static body count — dev overlay / leak reporting. */
+  getStaticBodyCount() {
+    let count = 0;
+    for (const body of this._bodyRegistry.values()) {
+      if (body && body.isStatic) count += 1;
+    }
+    return count;
+  }
+
+  /** Constraints registered with the shared Matter world. */
+  getConstraintCount() {
+    const constraints = this.world?.localWorld?.constraints ?? this.engine?.world?.constraints;
+    return Array.isArray(constraints) ? constraints.length : 0;
   }
 
   /** Prevent runaway velocities from tunnelling bodies out of the arena. */
@@ -276,7 +305,7 @@ export class PhysicsManager {
     this.accumulator = 0;
     this.timeScale = 1;
     this._bodyRegistry.clear();
-    this.profile = { lastStepCount: 0, totalTicks: 0, stepsSkipped: 0 };
+    this.profile = { lastStepCount: 0, lastStepMs: 0, totalTicks: 0, stepsSkipped: 0 };
   }
 
   destroy() {

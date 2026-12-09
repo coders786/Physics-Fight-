@@ -60,13 +60,43 @@ if (game) {
     );
   }
 
-  // ---- Visibility: pause the sim while hidden, resume cleanly ----
+  // ---- Visibility: pause the sim while hidden, show PAUSED on return ----
+  // Spec 1.3 / acceptance test 9: hiding the tab stops accumulation immediately,
+  // audio is suspended and held keys are cleared, so the fighter cannot keep
+  // walking into a pit while the player is on another tab. Returning shows the
+  // PAUSED plate; any key resumes.
   document.addEventListener('visibilitychange', () => {
     const scene = game.scene?.getScene('ArenaScene');
-    const physics = scene?.__physicsForQA__ ?? scene?._physics;
+    if (!scene) return;
+    const physics = scene.__physicsForQA__ ?? scene._physics;
     if (!physics) return;
-    if (document.hidden) physics.pause();
-    else physics.resume();
+
+    if (document.hidden) {
+      // Stop reading keys *before* pausing so nothing stays latched.
+      scene._input?.clearAllDown?.();
+      scene._input?.setSuspended?.(true);
+      physics.pause();
+      scene._audio?.suspend?.();
+      scene._autoPaused = true;
+      return;
+    }
+
+    // Returning: keep the sim paused and let the player resume deliberately, so
+    // a long absence can never resume straight into a fall.
+    physics.resume();
+    physics.pause();
+    scene._hud?.pause?.();
+    scene._audio?.resume?.();
+  });
+
+  // Any key resumes from an auto-pause (spec: "any key resumes").
+  window.addEventListener('keydown', () => {
+    const scene = game.scene?.getScene('ArenaScene');
+    if (!scene?._autoPaused) return;
+    if (!scene._hud?.paused) return;
+    scene._autoPaused = false;
+    scene._hud.resume();
+    scene._input?.setSuspended?.(false);
   });
 
   // ---- Resize: Scale.FIT already handles the canvas; keep the world synced ----

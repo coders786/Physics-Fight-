@@ -16,7 +16,7 @@ export const PHYSICS_CONFIG = Object.freeze({
   FIXED_HZ: 60,
   FIXED_STEP_MS: 1000 / 60,
   /** Never simulate more than this many steps in one rendered frame (spiral-of-death guard). */
-  MAX_STEPS_PER_FRAME: 5,
+  MAX_STEPS_PER_FRAME: 4,
   /** Clamp a single rendered frame delta so tab-switching cannot explode the sim. */
   MAX_FRAME_DELTA_MS: 120,
 
@@ -128,20 +128,22 @@ export const MATERIALS = Object.freeze({
 export const FIGHTER_PHYSICS = Object.freeze({
   WIDTH: 52,
   HEIGHT: 52,
-  CHAMFER: 7,
+  CHAMFER: 5,
   DENSITY: 0.0024,
-  FRICTION: 0.45,
-  FRICTION_STATIC: 0.8,
+  // The controller owns horizontal velocity, so the body itself has no
+  // friction; ground feel comes from GROUND_ACCEL/GROUND_DECEL.
+  FRICTION: 0,
+  FRICTION_STATIC: 0,
   FRICTION_AIR: 0.018,
   RESTITUTION: 0.02,
 
-  MAX_RUN_SPEED: 5.6,
+  MAX_RUN_SPEED: 5.2,
   GROUND_ACCEL: 0.95,
   AIR_ACCEL: 0.5,
   GROUND_DECEL: 1.35,
   AIR_DECEL: 0.16,
 
-  JUMP_VELOCITY: -11.2,
+  JUMP_VELOCITY: -12.4,
   JUMP_CUT_MULT: 0.42,
   COYOTE_MS: 95,
   JUMP_BUFFER_MS: 110,

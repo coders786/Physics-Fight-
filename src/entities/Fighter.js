@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { DEPTH, PALETTE } from '../config/theme.js';
+import { DEPTH, PALETTE, WORLD } from '../config/theme.js';
 import { COLLISION, COLLISION_MASKS, FIGHTER_PHYSICS } from '../config/physicsConfig.js';
 import { clamp } from '../utils/MathUtils.js';
 import { resolveAimAngle } from '../utils/Angles.js';
@@ -461,7 +461,9 @@ export class Fighter {
 
   /** True when the centre of mass has crossed the void plane. */
   isBelowKillPlane() {
-    return !!this.body && this.body.position.y >= 780;
+    // Must read the shared constant: a hardcoded copy silently desynced from
+    // WORLD.KILL_Y and eliminated fighters 60px above the real kill plane.
+    return !!this.body && this.body.position.y >= WORLD.KILL_Y;
   }
 
   /* ------------------------------------------------------------------ */

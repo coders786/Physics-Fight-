@@ -65,6 +65,28 @@ export class AudioManager {
     window.addEventListener('keydown', this._unlockBound, { passive: true });
   }
 
+  /** Suspend the audio clock (tab hidden). Safe to call repeatedly. */
+  suspend() {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    try {
+      ctx.suspend().catch(() => {});
+    } catch {
+      /* context already closing */
+    }
+  }
+
+  /** Resume after a suspend. No-op when the context was never unlocked. */
+  resume() {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'suspended') return;
+    try {
+      ctx.resume().catch(() => {});
+    } catch {
+      /* context already closing */
+    }
+  }
+
   ensureContext() {
     if (this.ctx) return this.ctx;
     const AC = window.AudioContext || window.webkitAudioContext;

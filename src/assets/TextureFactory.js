@@ -1121,6 +1121,63 @@ export class TextureFactory {
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, w, h);
     });
+    this.bakePickupCapsule();
+  }
+
+  /**
+   * Pickup capsule: a matte olive-steel shell with a brass band and a small
+   * dark window, so it reads as salvaged hardware rather than a glowing orb.
+   */
+  bakePickupCapsule(key = 'pickup_capsule') {
+    return this.bake(key, 40, 40, (ctx, w, h) => {
+      const cx = w / 2;
+      const cy = h / 2;
+      const r = 15;
+      ctx.clearRect(0, 0, w, h);
+
+      // Cast shadow underneath.
+      ctx.fillStyle = 'rgba(9,14,16,0.34)';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + r - 1, r * 0.78, r * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shell.
+      const shell = ctx.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
+      shell.addColorStop(0, '#8FA88C');
+      shell.addColorStop(0.45, '#6E8570');
+      shell.addColorStop(1, '#43524A');
+      ctx.fillStyle = shell;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, r, r * 1.08, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rim light along the upper-left.
+      ctx.strokeStyle = 'rgba(226,240,222,0.55)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, r - 0.8, r * 1.08 - 0.8, 0, Math.PI * 0.78, Math.PI * 1.62);
+      ctx.stroke();
+
+      // Brass band.
+      ctx.fillStyle = '#C8A063';
+      ctx.fillRect(cx - r, cy - 3, r * 2, 6);
+      ctx.fillStyle = 'rgba(60,44,20,0.35)';
+      ctx.fillRect(cx - r, cy + 1.4, r * 2, 1.4);
+
+      // Dark window slot.
+      ctx.fillStyle = '#1C2724';
+      ctx.fillRect(cx - 7, cy - 8.5, 14, 5);
+      ctx.fillStyle = 'rgba(143,227,216,0.85)';
+      ctx.fillRect(cx - 6, cy - 7.6, 12, 3.2);
+
+      // Bolts.
+      ctx.fillStyle = '#2C3833';
+      for (const dy of [-10, 10]) {
+        ctx.beginPath();
+        ctx.arc(cx, cy + dy, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
   }
 
   /** Menu / results backdrop — wide arena deck painting used behind the UI. */
