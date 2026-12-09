@@ -427,6 +427,33 @@ export class Fighter {
     const crouchMult = this.crouching ? P.CROUCH_SCALE : 1;
     const tumbleMult = this.tumbleSteps > 0 ? P.TUMBLE_AIR_ACCEL_MULT : 1;
     const stumbleMult = this.stumbleSteps > 0 ? P.STUMBLE_ACCEL_MULT : 1;
+
+    /**
+     * KNOCKBACK OVERRIDE (spec 2.8).
+     *
+     * While a launch is still faster than the fighter can run, forward input
+     * steers but never clamps. Silently clamping an 11 px/step launch to the
+     * 5.2 px/step run speed on the next step would delete the knockback the
+     * player just suffered, and would make DI meaningless.
+     *
+     * Control returns to normal once the launch decays below run speed, which
+     * is what bounds total control-loss time.
+     */
+    const carryingLaunch = Math.abs(v.x) > P.MAX_RUN_SPEED * speedMult * crouchMult;
+    if (carryingLaunch) {
+      if (moveX !== 0) {
+        // Weak steering authority while launched; never enough to cancel it.
+        const steer = (this.grounded ? P.GROUND_ACCEL : P.AIR_ACCEL) * 0.35;
+        this._setVelocity(v.x + moveX * steer, v.y);
+      } else if (this.grounded) {
+        // Ground friction still bleeds it off, just not at decel speed.
+        this._setVelocity(v.x * 0.985, v.y);
+      } else {
+        this._setVelocity(v.x * P.AIR_DRAG, v.y);
+      }
+      return;
+    }
+
     const maxSpeed = P.MAX_RUN_SPEED * speedMult * crouchMult;
 
     if (moveX !== 0) {
@@ -494,6 +521,8 @@ export class Fighter {
     this.tumbleSteps = 0;
     this.tumbleSpin = 0;
     this.stumbleSteps = 0;
+    // Active state is recomputed next tick; keep it truthful in the meantime.
+    this.state = 'DASHING';
     this._setVelocity(dx * P.DASH_SPEED, dy * P.DASH_SPEED);
 
     this._squash = 0.22;
@@ -822,9 +851,14 @@ export class Fighter {
    */
   _applyLaunchState(launch) {
     const P = FIGHTER_PHYSICS;
-    if (this.tumbleLockoutSteps > 0 && this.tumbleSteps <= 0) return;
+    /**
+     * The lockout prevents a NEW tumble starting within 300 ms of the last one
+     * ending (spec 2.8). It must not suppress the launch velocity — that is
+     * applied by the caller and is purely physical.
+     */
+    const canTumble = !(this.tumbleLockoutSteps > 0 && this.tumbleSteps <= 0);
 
-    if (launch.tumble) {
+    if (launch.tumble && canTumble) {
       const steps = Math.min(P.TUMBLE_MAX_STEPS, Math.round(launch.magnitude * (P.TUMBLE_MS_PER_UNIT / (1000 / 60))));
       this.tumbleSteps = Math.max(this.tumbleSteps, steps);
       this.tumbleLockoutSteps = steps + P.TUMBLE_LOCKOUT_STEPS;
@@ -832,7 +866,7 @@ export class Fighter {
       this.tumbleSpin = (this._knockDirX || 1) * 0.22;
       this.state = 'TUMBLING';
       this.stumbleSteps = 0;
-    } else if (launch.stumble) {
+    } else if (launch.stumble && canTumble) {
       this.stumbleSteps = P.STUMBLE_STEPS;
       if (this.tumbleSteps <= 0) this.state = 'GROUNDED';
     }

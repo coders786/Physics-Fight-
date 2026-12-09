@@ -169,8 +169,9 @@ export class ArenaBuilder {
 
   _buildTerrain(instance, def) {
     for (const strip of def.terrain ?? []) {
-      const { col, row, w = 1, h = 1 } = strip;
-      const centre = gridRectToWorldCenter(col, row, w, h);
+      const { col, row, w = 1, h = 1, offsetX = 0, offsetY = 0 } = strip;
+      const gridCentre = gridRectToWorldCenter(col, row, w, h);
+      const centre = { x: gridCentre.x + offsetX, y: gridCentre.y + offsetY };
       const width = w * WORLD.TILE_SIZE;
       const height = h * WORLD.TILE_SIZE;
       const material = this.physics.getMaterial(strip.material ?? 'wood');

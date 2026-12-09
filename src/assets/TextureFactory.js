@@ -872,6 +872,59 @@ export class TextureFactory {
   /*  WEAPONS                                                         */
   /* ================================================================ */
 
+  /**
+   * Snow block (58x58). Snow is the softest material in the game, so it reads
+   * as a thick white cap over packed ice-blue base, not as grey stone.
+   */
+  bakeSnowBlock(key = 'block_snow', variant = 0) {
+    return this.bake(key, 58, 58, (ctx, w, h) => {
+      const rng = createRng(0x5b0a + variant * 31);
+      const inset = 1;
+      chamferPath(ctx, inset, inset, w - inset * 2, h - inset * 2, 3);
+      // Packed base: pale blue.
+      const g = ctx.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, '#dfe9ef');
+      g.addColorStop(0.45, '#c2d3de');
+      g.addColorStop(1, '#93a8b8');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.save();
+      chamferPath(ctx, inset, inset, w - inset * 2, h - inset * 2, 3);
+      ctx.clip();
+      // Thick snow cap across the top third, with a soft scalloped edge.
+      ctx.fillStyle = '#fbfdfe';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(w, 0);
+      ctx.lineTo(w, h * 0.3);
+      for (let i = 8; i >= 0; i--) {
+        const px = (i / 8) * w;
+        const py = h * 0.3 + Math.sin(i * 2.3 + variant) * 3 + rng() * 2;
+        ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.fillRect(0, h * 0.3, w, 2);
+      // Airy speckle below the cap.
+      for (let i = 0; i < 26; i++) {
+        const px = rng() * w;
+        const py = h * 0.34 + rng() * h * 0.62;
+        ctx.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.35)' : 'rgba(96,124,145,0.18)';
+        ctx.beginPath();
+        ctx.arc(px, py, 0.8 + rng() * 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // A few embedded glints.
+      for (let i = 0; i < 5; i++) {
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.fillRect(rng() * w, rng() * h, 1.5, 1.5);
+      }
+      ctx.restore();
+      bevel(ctx, inset, inset, w - inset * 2, h - inset * 2, 0.3, 0.28, 3);
+    });
+  }
+
   bakeWeapon(key, painter) {
     return painter();
   }
@@ -1356,6 +1409,7 @@ export class TextureFactory {
         this.bakeIceBlock('block_ice', 0);
         this.bakeIceBlock('block_ice2', 1);
         this.bakeStoneBlock('block_stone', 0);
+        this.bakeSnowBlock('block_snow', 0);
         this.bakeSteelPlank('block_steel');
         this.bakeCrate();
         this.bakeBoulder();

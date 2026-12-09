@@ -123,6 +123,7 @@ export const ARENA_DEFINITIONS = [
     devOnly: true,
     rotationWeight: 0,
     hazards: [],
+    // Clear of the ramp foot (cols 1-9) and the far ledge.
     spawns: {
       1: { col: 2, row: 9 },
       2: { col: 19, row: 9 },
@@ -133,27 +134,36 @@ export const ARENA_DEFINITIONS = [
       // by accelerating and releasing anywhere on the band.
       { col: 0, row: 10, w: 6, h: 2, material: 'wood', texture: 'block_wood', kind: 'ground' },
       { col: 6, row: 10, w: 5, h: 2, material: 'ice', texture: 'block_ice', kind: 'ground' },
-      { col: 11, row: 10, w: 5, h: 2, material: 'snow', texture: 'block_stone', kind: 'ground' },
+      { col: 11, row: 10, w: 5, h: 2, material: 'snow', texture: 'block_snow', kind: 'ground' },
       { col: 16, row: 10, w: 6, h: 2, material: 'stone', texture: 'block_stone', kind: 'ground' },
 
-      // ---- Upper deck (rows 4-5), reached only by jumping. ----
-      // 26.6 degree ice ramp up to the deck: rise 2 tiles over a 4 tile run.
+      // ---- Raised test course ------------------------------------------
+      // 26.6 degree ice ramp: a real ramp that starts on the floor and rises
+      // 4 tiles (232px) over an 8 tile run (464px). Rises 2:1 which measures
+      // 26.6 degrees exactly, matching the spec's slope test.
+      /**
+       * Ice ramp, cols 15-19, rising from the stone band up to the far ledge.
+       *
+       * Deliberately on the RIGHT half: the wood/ice/snow/stone floor lane on
+       * the left stays completely flat so stopping distance can be measured
+       * without a ramp foot in the way.
+       */
       {
-        col: 2,
-        row: 5,
-        w: 5,
+        col: 15,
+        row: 7,
+        w: 6,
         h: 1,
         material: 'ice',
         texture: 'block_ice',
         kind: 'ground',
         angle: -26.6,
+        offsetX: 0,
+        offsetY: 4,
       },
-      // Deck landing shelf after the ramp.
-      { col: 7, row: 4, w: 4, h: 1, material: 'wood', texture: 'block_wood', kind: 'ground' },
-      // 2-tile step up from the shelf (a fighter must jump it).
-      { col: 11, row: 3, w: 2, h: 2, material: 'stone', texture: 'block_stone', kind: 'ground' },
-      // 6-tile gap between the step top and the far ledge.
-      { col: 19, row: 3, w: 3, h: 2, material: 'wood', texture: 'block_wood', kind: 'ground' },
+      // 2-tile step up from the ramp head (a fighter must jump it).
+      { col: 11, row: 5, w: 2, h: 2, material: 'stone', texture: 'block_stone', kind: 'ground' },
+      // Landing shelf, 6 tiles left of the step: the gap the jump must clear.
+      { col: 4, row: 5, w: 4, h: 1, material: 'wood', texture: 'block_wood', kind: 'ground' },
 
       // Walls.
       { col: 0, row: 0, w: 1, h: 10, material: 'stone', texture: 'block_stone', visible: false, kind: 'wall' },
@@ -166,10 +176,12 @@ export const ARENA_DEFINITIONS = [
      * through a band without clipping a prop.
      */
     props: [
-      { col: 7, row: 3, type: 'crate' },
-      { col: 8, row: 3, type: 'largeCrate' },
-      { col: 9, row: 3, type: 'piano' },
-      { col: 20, row: 2, type: 'boulder' },
+      // Mass bench, sitting on the flat shelf at row 5 (cols 4-7).
+      { col: 4, row: 4, type: 'crate' },
+      { col: 5, row: 4, type: 'largeCrate' },
+      { col: 6, row: 4, type: 'piano' },
+      // The boulder starts at the step top so it can be rolled down the ramp.
+      { col: 12, row: 4, type: 'boulder' },
     ],
     backdrop: { variant: 'tundra', fogAlpha: 0.12 },
   },
