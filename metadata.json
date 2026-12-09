@@ -1,6 +1,0 @@
-{
-  "name": "Physics Fight",
-  "description": "Local 2-player 2D rigid-body physics brawler built with Phaser 3 and Matter.js.",
-  "requestFramePermissions": [],
-  "majorCapabilities": []
-}
