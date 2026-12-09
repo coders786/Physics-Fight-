@@ -43,6 +43,8 @@ export class ContactManager {
     this._lastPos = new Map();
     /** bodyId -> velocity captured before the solver ran this step. */
     this._preVel = new Map();
+    /** `${bodyId}:${playerId}` -> overlap depth captured before the solver. */
+    this._preOverlap = new Map();
     this.tick = 0;
     this.enabled = true;
     this.stats = { impacts: 0, crushTicks: 0, pushes: 0, ejected: 0 };
@@ -63,9 +65,23 @@ export class ContactManager {
   capturePreStep(fighters) {
     if (!this.enabled) return;
     this._preVel.clear();
-    for (const body of this._heavyBodies()) {
+    /**
+     * Overlap must ALSO be sampled before the solver: a body arriving on a
+     * fighter is pushed clear within the same step, so by onAfterStep the two
+     * no longer intersect and the impact would never be registered.
+     */
+    this._preOverlap.clear();
+    const heavies = this._heavyBodies();
+    for (const body of heavies) {
       const v = body.velocity ?? { x: 0, y: 0 };
       this._preVel.set(body.id, { x: v.x, y: v.y });
+    }
+    for (const fighter of fighters ?? []) {
+      if (!fighter?.body || fighter.eliminated) continue;
+      for (const heavy of heavies) {
+        const depth = this._overlapDepth(fighter.body, heavy);
+        if (depth > 0) this._preOverlap.set(`${heavy.id}:${fighter.playerId}`, depth);
+      }
     }
     this._preVelFighters = fighters;
   }
@@ -110,7 +126,14 @@ export class ContactManager {
 
     for (const heavy of heavies) {
       if (heavy === body) continue;
-      const overlap = this._overlapDepth(body, heavy);
+      /**
+       * Prefer the pre-solver depth: the solver separates overlapping bodies in
+       * the same step, so a post-solver sample reads 0 for an impact that just
+       * happened.
+       */
+      const preKey = `${heavy.id}:${fighter.playerId}`;
+      const preDepth = this._preOverlap.get(preKey) ?? 0;
+      const overlap = Math.max(this._overlapDepth(body, heavy), preDepth);
       if (overlap <= 0) {
         this._clearCrush(heavy, fighter);
         continue;
@@ -328,6 +351,7 @@ export class ContactManager {
     this._crush.clear();
     this._lastPos.clear();
     this._preVel.clear();
+    this._preOverlap.clear();
     this.stats = { impacts: 0, crushTicks: 0, pushes: 0, ejected: 0 };
   }
 
