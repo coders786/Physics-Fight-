@@ -81,11 +81,62 @@ inputs, open **CONTROLS** and rebind your dash — the game suggests `/` or
 | Grid origin           | x = 2, y = 24 |
 | HUD safe band         | top 64 px (no tile in row 0) |
 | Kill plane            | y = 840   |
+| Gravity               | 0.55 px/step^2 |
 | Fixed physics step    | 16.667 ms (60 Hz) |
 | Max steps per frame   | 4         |
 | Fighter size          | 52x52 px  |
 | Max HP                | 100       |
 | Player 1 / 2 colour   | `#6B6BE8` / `#EE6B5B` |
+| Solver iterations     | 8 position / 6 velocity / 3 constraint |
+| Velocity clamp        | 28 px/step, 0.6 rad/step |
+| Dynamic body budget   | 90 |
+
+### Fighter movement (all measured in fixed steps, never milliseconds)
+
+| Behaviour | Value |
+| --- | --- |
+| Run speed | 5.2 px/step (312 px/s) |
+| Jump | -12.4 px/step, about 135 px peak (2.3 tiles) |
+| Jump cut | release clamps to -6.5, about 58 px (1 tile) |
+| Coyote time | 6 steps after leaving a ledge |
+| Jump buffer | 7 steps before landing |
+| Corner / ledge forgiveness | 6 px |
+| Dash | 15 px/step x 9 steps = 135 px, 8-way |
+| Dash exit | 55% speed, capped at 8 px/step |
+| Dash cooldown | 96 steps (1.6 s) from the end of the dash |
+| Dash i-frames | light projectiles only, first 6 steps |
+
+### Materials
+
+The body has **zero friction**; all ground feel comes from the controller
+reading the surface it stands on.
+
+| Material | Friction | Restitution | Run accel | Stop decel | Max speed | Slide at full speed |
+| --- | --- | --- | --- | --- | --- | --- |
+| wood  | 0.55 | 0.12 | 1.00 | 1.00 | 1.00 | 0.42 tiles |
+| ice   | 0.03 | 0.10 | 0.55 | 0.12 | 1.00 | 3.84 tiles |
+| snow  | 0.80 | 0.02 | 1.35 | 1.50 | 0.85 | 0.29 tiles |
+| stone | 0.85 | 0.05 | 1.50 | 1.60 | 0.90 | 0.36 tiles |
+
+### Masses
+
+Mass is **set from a table**, never derived from sprite area x density.
+
+| Object | Mass | Collider |
+| --- | --- | --- |
+| Fighter | 10 | 52x52 chamfered box |
+| Small crate | 4 | 36x36 box |
+| Large crate | 9 | 58x58 box |
+| Loose wood tile | 9 | 58x58 box |
+| Loose ice tile | 8 | 58x58 box |
+| Loose stone tile | 22 | 58x58 box |
+| Bridge plank | 5 | 58x20 box |
+| Boulder | 45 | 9-sided polygon, r30 |
+| Piano | 90 | compound 96x62 |
+| Cage | 12 | four thin walls |
+
+Push force scales as `10 / (10 + mass)`, so a crate shifts readily, a boulder
+barely moves, and a piano is a wall. A crate can never move a boulder.
 
 ---
 
@@ -169,6 +220,13 @@ Active only when `import.meta.env.DEV` is true, so nothing ships in production.
 | `F2`           | Restart the current round |
 | `F3`           | Toggle Matter wireframe debug rendering |
 | `F4`           | Set both fighters to 1 HP (draw / double-KO testing) |
+| `L`            | Load `LAB-01`, the dev physics lab (never in the match rotation) |
+
+The physics lab (`LAB-01`) is a bench, not an arena: four full-width material
+bands for stopping-distance tests, a 26.6-degree ice ramp, a two-tile step and a
+six-tile gap on the upper deck, and a crate / large crate / boulder / piano row
+for mass and push tests. `ARENA_IDS` excludes any definition marked `devOnly`,
+so it cannot appear in a real match.
 
 ---
 
@@ -184,7 +242,32 @@ scrollbars and correct pointer coordinates.
 
 ## Chunk status
 
-This repository contains **Chunk 1: Core Foundation & Main Loop**.
+This repository contains **Chunks 1-2: Core Foundation and the Physics World**.
+
+### Chunk 1 — Core Foundation (done)
+
+- Six scenes with the full Menu → Controls → Arena → Results flow
+- Both players controllable simultaneously with rebindable input
+- HP-zero and ring-out eliminations, simultaneous-DRAW handling
+- First-to-3/5/7 matches with a Results screen and REMATCH
+- Shutter transitions, HUD, scoreboard and off-screen fighter indicators
+
+### Chunk 2 — Physics World & Movement (done)
+
+- 0.55 px/step^2 gravity with weighted falls, apex hang and terminal velocity
+- Material-aware fighter controller: acceleration, stopping and slope slide all
+  read the surface underfoot
+- Four-state controller (GROUNDED / AIRBORNE / DASHING / TUMBLING) with coyote
+  time, jump buffering, variable jump height, corner correction and ledge
+  forgiveness
+- Eight-way dash with startup i-frames against light projectiles only
+- HP-scaled knockback composer with 80/20 direction, momentum composition,
+  12-degree DI, tumble and stumble
+- Explicit mass table, boulder and piano props, push force, impact damage,
+  per-pair damage cooldown and crush-with-ejection
+- Body budget, out-of-bounds culling and sleeping
+- `LAB-01`, a dev-only physics lab with four material bands, a 26.6-degree ice
+  ramp, a two-tile step, a six-tile gap and a prop mass bench
 
 - Six scenes with the full Menu → Controls → Arena → Results flow
 - Both players controllable simultaneously with rebindable input

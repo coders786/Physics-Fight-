@@ -16,6 +16,7 @@ import { eventBus } from '../utils/EventBus.js';
  *   F2     restart the current round
  *   F3     toggle Matter wireframe debug rendering
  *   F4     set both fighters to 1 HP (draw / double-KO testing)
+ *   L      load the LAB-01 physics bench (never in the match rotation)
  *
  * The overlay reads live objects every frame but never mutates simulation state;
  * the only writes are the explicit debug actions above, which run on keydown.
@@ -116,6 +117,10 @@ export class DevOverlay {
         event.preventDefault?.();
         this.forceDrawSetup();
         break;
+      case 'KeyL':
+        event.preventDefault?.();
+        this.loadPhysicsLab();
+        break;
       default:
         break;
     }
@@ -125,6 +130,20 @@ export class DevOverlay {
   /* ------------------------------------------------------------------ */
   /*  Debug actions                                                     */
   /* ------------------------------------------------------------------ */
+
+  /**
+   * Load the dev-only physics bench (spec 2.12).
+   *
+   * LAB-01 is marked `devOnly`, so the shuffle bag never selects it; this is the
+   * only way into it during play.
+   */
+  loadPhysicsLab() {
+    const arena = this.$?.arena;
+    if (!arena) return;
+    const def = (arena.definitions?.() ?? []).find((a) => a.id === 'LAB-01');
+    if (!def) return;
+    this.$?.round?.debugLoadArena?.(def.id);
+  }
 
   /** Load a specific arena by 1-based index. */
   jumpToArena(index) {
