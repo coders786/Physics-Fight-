@@ -735,6 +735,118 @@ export class TextureFactory {
   }
 
   /** 24x24 debris chunk used by DestructibleBlock shards. */
+  /**
+   * Boulder prop (64x64). Irregular silhouette so a rolling body reads as
+   * rolling even before the sprite rotates.
+   */
+  bakeBoulder(key = 'prop_boulder') {
+    return this.bake(key, 64, 64, (ctx, w, h) => {
+      const rng = createRng(0xb0d1e);
+      const cx = w / 2;
+      const cy = h / 2;
+      const r = 29;
+      // Nine-sided irregular polygon, matching the Matter collider.
+      const pts = [];
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * Math.PI * 2 - Math.PI / 2;
+        const wobble = 0.86 + rng() * 0.2;
+        pts.push([cx + Math.cos(a) * r * wobble, cy + Math.sin(a) * r * wobble]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      const g = ctx.createRadialGradient(cx - 9, cy - 11, 4, cx, cy, r);
+      g.addColorStop(0, '#9aa4a9');
+      g.addColorStop(0.55, '#767f84');
+      g.addColorStop(1, '#4c5357');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(28,33,36,0.8)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.save();
+      ctx.clip();
+      // Cracks and mineral speckle.
+      ctx.strokeStyle = 'rgba(36,42,45,0.55)';
+      ctx.lineWidth = 1.2;
+      for (let i = 0; i < 4; i++) {
+        ctx.beginPath();
+        let px = 12 + rng() * 40;
+        let py = 12 + rng() * 40;
+        ctx.moveTo(px, py);
+        for (let j = 0; j < 3; j++) {
+          px += (rng() - 0.5) * 18;
+          py += (rng() - 0.5) * 18;
+          ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      grain(ctx, 0, 0, w, h, rng, 0.8, 0.07);
+      ctx.restore();
+      // Lit top-left edge.
+      ctx.strokeStyle = 'rgba(226,236,240,0.28)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pts[6][0], pts[6][1]);
+      ctx.lineTo(pts[7][0], pts[7][1]);
+      ctx.lineTo(pts[8][0], pts[8][1]);
+      ctx.stroke();
+    });
+  }
+
+  /** Piano prop (100x66). Upright cabinet with lid, keys and three legs. */
+  bakePiano(key = 'prop_piano') {
+    return this.bake(key, 100, 66, (ctx, w, h) => {
+      const rng = createRng(0x91a20);
+      // Legs.
+      ctx.fillStyle = '#241f1c';
+      for (const lx of [10, w - 16, w / 2 - 3]) {
+        ctx.fillRect(lx, h - 14, 6, 13);
+      }
+      // Cabinet.
+      const bodyY = 6;
+      const bodyH = h - 20;
+      roundRectPath(ctx, 3, bodyY, w - 6, bodyH, 4);
+      const g = ctx.createLinearGradient(0, bodyY, 0, bodyY + bodyH);
+      g.addColorStop(0, '#3c322d');
+      g.addColorStop(0.5, '#241d19');
+      g.addColorStop(1, '#15100e');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      // Lid: a lit top slab.
+      ctx.fillStyle = '#4a3c34';
+      roundRectPath(ctx, 5, bodyY + 1, w - 10, 8, 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,235,205,0.16)';
+      ctx.fillRect(6, bodyY + 2, w - 12, 2);
+      // Key bed.
+      const keyY = bodyY + bodyH - 18;
+      ctx.fillStyle = '#e8e2d4';
+      ctx.fillRect(10, keyY, w - 20, 12);
+      ctx.fillStyle = '#151210';
+      for (let i = 0; i < 15; i++) {
+        const kx = 10 + i * ((w - 20) / 15);
+        ctx.fillRect(kx, keyY, 1.2, 12);
+        // Black keys on the classic 2-3 pattern.
+        if (i % 7 !== 2 && i % 7 !== 6) {
+          ctx.fillRect(kx + (w - 20) / 30, keyY, 3.4, 7);
+        }
+      }
+      // Fallboard shadow.
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(10, keyY - 4, w - 20, 4);
+      // Bench line + gold catch.
+      ctx.fillStyle = 'rgba(198,160,84,0.7)';
+      ctx.fillRect(w - 26, bodyY + bodyH - 30, 9, 3);
+      grain(ctx, 0, 0, w, h, rng, 0.5, 0.05);
+      bevel(ctx, 3, bodyY, w - 6, bodyH, 0.16, 0.4, 3);
+    });
+  }
+
   bakeDebris(key = 'debris_wood', tint = 0xa97b4b) {
     return this.bake(key, 24, 24, (ctx, w, h) => {
       const rng = createRng(0xd3b1 + tint);
@@ -1246,6 +1358,8 @@ export class TextureFactory {
         this.bakeStoneBlock('block_stone', 0);
         this.bakeSteelPlank('block_steel');
         this.bakeCrate();
+        this.bakeBoulder();
+        this.bakePiano();
         this.bakeDebris('debris_wood', 0xa97b4b);
         this.bakeDebris('debris_ice', 0x9fd0e4);
         this.bakeDebris('debris_stone', 0x8b949a);

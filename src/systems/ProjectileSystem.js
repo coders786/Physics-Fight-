@@ -1,4 +1,4 @@
-import { PHYSICS_CONFIG } from '../config/physicsConfig.js';
+import { PHYSICS_CONFIG, FIGHTER_PHYSICS } from '../config/physicsConfig.js';
 import { ObjectPool } from '../utils/ObjectPool.js';
 import { Projectile } from '../entities/Projectile.js';
 
@@ -145,7 +145,11 @@ export class ProjectileSystem {
   }
 
   /** Swept ray: find the first fighter body between two points. */
-  raycastFighters(x1, y1, x2, y2, ownerId, width = 3) {
+  /**
+   * @param {object} [projectile] when supplied, dash light-projectile immunity
+   *   is applied here (spec 2.7) so every weapon inherits it from one place.
+   */
+  raycastFighters(x1, y1, x2, y2, ownerId, width = 3, projectile = null) {
     if (this.fighters.length === 0) return null;
     const bodies = this.fighters
       .filter((f) => !f.eliminated && f.body)
@@ -163,6 +167,12 @@ export class ProjectileSystem {
       const body = c.body ?? c.bodyB ?? c.bodyA;
       const fighter = this.fighters.find((f) => f.body === body || f.body?.id === body?.id);
       if (!fighter || fighter.playerId === ownerId) continue;
+      /**
+       * Dash i-frames (spec 2.7): during the FIRST 6 steps of a dash, LIGHT
+       * projectiles pass through. Explosions and heavy bodies still connect —
+       * dashing is a dodge, not invulnerability.
+       */
+      if (projectile && this._ignoredByDash(fighter, projectile)) continue;
       return {
         fighter,
         x: (x1 + x2) / 2,
@@ -170,6 +180,19 @@ export class ProjectileSystem {
       };
     }
     return null;
+  }
+
+  /**
+   * True when a light projectile should pass through a dashing fighter.
+   *
+   * Only bullets/plasma (anything flagged `projectile.bullet`) qualify, and only
+   * within DASH_LIGHT_IFRAME_STEPS of the dash starting.
+   */
+  _ignoredByDash(fighter, projectile) {
+    if (!projectile.bullet) return false;
+    if (!fighter.dashActive) return false;
+    const elapsed = this.physics.tick - (fighter.dashStartedTick ?? -Infinity);
+    return elapsed < FIGHTER_PHYSICS.DASH_LIGHT_IFRAME_STEPS;
   }
 
   /**
@@ -187,7 +210,9 @@ export class ProjectileSystem {
     const length = Math.hypot(dx, dy);
     if (length < 0.001) return null;
 
-    const fighterHit = this.raycastFighters(x1, y1, x2, y2, projectile.ownerId, width);
+    const fighterHit = this.raycastFighters(
+      x1, y1, x2, y2, projectile.ownerId, width, projectile,
+    );
     if (fighterHit) return fighterHit;
 
     // Terrain pass: world bodies minus the projectile itself and its owner.

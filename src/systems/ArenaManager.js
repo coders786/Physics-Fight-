@@ -1,4 +1,4 @@
-import { ARENA_DEFINITIONS, getArenaDef } from '../arenas/ArenaDefinitions.js';
+import { ARENA_DEFINITIONS, ARENA_IDS, getArenaDef } from '../arenas/ArenaDefinitions.js';
 import { ArenaBuilder } from '../arenas/ArenaBuilder.js';
 import { ShuffleBag, createRng } from '../utils/RandomUtils.js';
 import { matchState } from '../config/matchConfig.js';
@@ -18,7 +18,7 @@ export class ArenaManager {
     this.builder = new ArenaBuilder(scene, deps);
     this.rng = createRng(Date.now() & 0xffffffff);
     this.bag = new ShuffleBag(
-      ARENA_DEFINITIONS.map((a) => a.id),
+      ARENA_IDS, // dev-only arenas excluded from the real rotation
       { rng: this.rng, repeatGuard: true },
     );
     this.current = null;
@@ -91,9 +91,30 @@ export class ArenaManager {
     this.loadedCount = 0;
   }
 
+  /**
+   * Copy body transforms onto prop sprites (spec 2.10).
+   *
+   * Runs on render frames, not fixed steps: a 144 Hz monitor must not do 144
+   * physics syncs. Bodies are authoritative; sprites never drive them.
+   */
+  syncProps() {
+    const list = this.current?.propBodies;
+    if (!list?.length) return;
+    for (const prop of list) {
+      const body = prop?.body;
+      const img = prop?.image;
+      if (!body || !img) continue;
+      img.x = body.position.x;
+      img.y = body.position.y;
+      // Boulders and crates tumble; the sprite must rotate with the collider.
+      img.rotation = body.angle;
+    }
+  }
+
   destroy() {
     this.clear();
     this.builder = null;
     this.scene = null;
   }
+
 }

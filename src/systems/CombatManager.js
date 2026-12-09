@@ -1,6 +1,7 @@
 import { WORLD } from '../config/theme.js';
 import { MATCH_CONFIG } from '../config/matchConfig.js';
 import { clamp } from '../utils/MathUtils.js';
+import { FIGHTER_PHYSICS } from '../config/physicsConfig.js';
 
 /**
  * COMBAT MANAGER — the only code path allowed to mutate fighter HP.
@@ -125,7 +126,18 @@ export class CombatManager {
     // Bullets and explosions use `once` (single-use per source). Continuous
     // heavy-body contact and bouncing orbs use a tick-windowed cooldown.
     const key = `${sourceId}:${targetId}`;
-    if (once || dedupeClass === 'single') {
+    /**
+     * Heavy-object contacts (`impact`, `crush`) are rate-limited by
+     * ContactManager's own per-pair cooldown (350 ms) and crush timer, and each
+     * call represents a genuinely new hit. Routing them through the permanent
+     * `once` dedupe would allow exactly one boulder impact per source for the
+     * whole match.
+     */
+    const selfRateLimited = type === 'impact' || type === 'crush';
+    if (selfRateLimited) {
+      // No dedupe here: ContactManager owns the 350 ms pair cooldown and the
+      // crush step counter, and has already decided this is a real hit.
+    } else if (once || dedupeClass === 'single') {
       if (this._dedupe.has(`once:${key}`)) {
         this.stats.deduped += 1;
         return 0;
@@ -173,6 +185,26 @@ export class CombatManager {
       this.stats.selfDamage[targetId] = (this.stats.selfDamage[targetId] || 0) + actual;
     }
 
+    // ---- Launch composition (spec 2.8) --------------------------------
+    // Only real hits from another fighter are composed; explosions and self
+    // damage carry their own explicit impulse.
+    let launch = null;
+    const hasDirectionalHit = !isSelfDamage && (appliedKnockX !== 0 || appliedKnockY !== 0);
+    if (hasDirectionalHit) {
+      const victimVel = targetFighter.body?.velocity ?? { x: 0, y: 0 };
+      const diInput = targetFighter.$.input?.getIntent?.(targetId)?.moveX ?? 0;
+      launch = this.composeKnockback({
+        base: Math.hypot(appliedKnockX, appliedKnockY),
+        dirX: Math.sign(appliedKnockX) || 1,
+        dirY: Math.sign(appliedKnockY),
+        hp: before,
+        maxHp: targetFighter.maxHp,
+        victimVel,
+        di: { x: diInput, y: targetFighter.$.input?.getIntent?.(targetId)?.moveY ?? 0 },
+      });
+      targetFighter._knockDirX = Math.sign(appliedKnockX) || 1;
+    }
+
     targetFighter.applyHitReaction?.({
       damage: actual,
       knockbackX: appliedKnockX,
@@ -181,6 +213,7 @@ export class CombatManager {
       type,
       attackerId,
       isSelfDamage,
+      launch,
     });
 
     if (actual > 0 || Math.abs(appliedKnockX) + Math.abs(appliedKnockY) > 0.5) {
@@ -209,6 +242,100 @@ export class CombatManager {
       });
     }
     return actual;
+  }
+
+  /**
+   * Compose a knockback velocity from a base magnitude (spec 2.8).
+   *
+   * The formula is deliberately one function so all four rules are testable in
+   * isolation:
+   *
+   *   1. Low HP launches further:  base * (1 + 0.6 * (100 - hp) / 100)
+   *   2. Direction is 80% along the hit, 20% straight up.
+   *   3. New velocity is `current * 0.35 + knockback`, so being launched does
+   *      not simply overwrite momentum — running into a hit collides with it.
+   *   4. Whichever way the victim holds the stick rotates the launch by up to
+   *      12 degrees (DI), shortening or lengthening the launch.
+   *
+   * @param {object} opts
+   * @param {number} opts.base          base knockback magnitude, px/step
+   * @param {number} opts.dirX          -1 or 1, direction of the hit
+   * @param {number} [opts.dirY]        optional vertical component of the hit
+   * @param {number} opts.hp            victim HP before damage
+   * @param {number} [opts.maxHp]       victim max HP
+   * @param {object} [opts.victimVel]   victim velocity before the hit
+   * @param {{x:number,y:number}} [opts.di] directional influence input (-1..1)
+   * @returns {{x:number, y:number, magnitude:number, tumble:boolean, stumble:boolean}}
+   */
+  composeKnockback({
+    base = 0,
+    dirX = 1,
+    dirY = 0,
+    hp = 100,
+    maxHp = 100,
+    victimVel = { x: 0, y: 0 },
+    di = { x: 0, y: 0 },
+  } = {}) {
+    const P = FIGHTER_PHYSICS;
+
+    // ---- 1. HP scaling -------------------------------------------------
+    const hpFraction = clamp(hp / Math.max(1, maxHp), 0, 1);
+    const scaled = Math.max(0, base) * (1 + P.KNOCKBACK_HP_SCALE * (1 - hpFraction));
+
+    // ---- 2. 80% along the hit, 20% up ----------------------------------
+    const signX = Math.sign(dirX) || 1;
+    let kx = scaled * 0.8 * signX;
+    let ky = -scaled * 0.2; // up is negative Y
+    // A downward hit (spike) keeps its angle instead of being lifted.
+    if (dirY > 0) {
+      kx = scaled * 0.2 * signX;
+      ky = scaled * 0.8;
+    }
+
+    // ---- 3. DI: holding into/away from the launch bends it up to 12 deg --
+    // Holding TOWARD the attacker (against the launch) bends the arc more
+    // upward and shortens horizontal travel; holding WITH the launch flattens
+    // it and carries further. Either way a held direction changes the launch.
+    const diLen = Math.hypot(di.x, di.y);
+    if (diLen > 0.1) {
+      const maxRad = (P.KNOCKBACK_DI_DEG * Math.PI) / 180;
+      const angle = Math.atan2(ky, kx);
+      // di.x is -1..1 in world space; +1 means holding right.
+      // Holding against the launch rotates the vector UP (negative Y).
+      const against = -di.x * signX; // +1 when holding into the hit
+      const length = Math.hypot(kx, ky);
+      /**
+       * DI rotates the launch vector toward or away from vertical.
+       *
+       * The knockback vector points right-and-up, so its angle is in the
+       * (-90deg, 0) quadrant: rotating it by a POSITIVE angle moves it toward
+       * horizontal (longer reach), a NEGATIVE angle steepens it (shorter reach).
+       * Holding into the hit must shorten the launch, i.e. steepen it.
+       */
+      const bend = -against * maxRad;
+      const a = angle + bend;
+      kx = Math.cos(a) * length;
+      ky = Math.sin(a) * length;
+    }
+
+    // ---- 4. Compose with existing momentum -----------------------------
+    const vx = (victimVel.x ?? 0) * P.KNOCKBACK_COMPOSE + kx;
+    const vy = (victimVel.y ?? 0) * P.KNOCKBACK_COMPOSE + ky;
+
+    /**
+     * Tumble/stumble threshold is judged on the INCOMING base magnitude, not on
+     * the 80/20 split. A `base` of 10 with the split produces an 8-px vector;
+     * classifying on 8 would call a 10 px/step knockback a stumble.
+     */
+    const magnitude = Math.max(0, base);
+    return {
+      x: vx,
+      y: vy,
+      magnitude,
+      // Above the threshold the victim TUMBLES, between the two it stumbles.
+      tumble: magnitude > P.TUMBLE_THRESHOLD,
+      stumble: magnitude >= P.STUMBLE_MIN && magnitude <= P.STUMBLE_MAX,
+    };
   }
 
   /**

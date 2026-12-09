@@ -1,9 +1,15 @@
 import Phaser from 'phaser';
 import { DEPTH, PALETTE, WORLD } from '../config/theme.js';
-import { COLLISION, COLLISION_MASKS, FIGHTER_PHYSICS } from '../config/physicsConfig.js';
+import {
+  COLLISION,
+  COLLISION_MASKS,
+  FIGHTER_PHYSICS,
+  PHYSICS_CONFIG,
+} from '../config/physicsConfig.js';
 import { clamp } from '../utils/MathUtils.js';
 import { resolveAimAngle } from '../utils/Angles.js';
 import { Weapon } from './Weapon.js';
+import { queryGround } from '../utils/GroundQuery.js';
 
 /**
  * FIGHTER — 52x52 chamfered Matter body with a hand-written controller.
@@ -42,17 +48,46 @@ export class Fighter {
     this.aimUp = false;
     this.crouching = false;
 
-    this.jumpBufferMs = 0;
-    this.coyoteMs = 0;
+    // ---- Controller state, counted in fixed STEPS (spec 2.5) ----
+    /** @type {'GROUNDED'|'AIRBORNE'|'DASHING'|'TUMBLING'} */
+    this.state = 'AIRBORNE';
+    this.jumpBufferSteps = 0;
+    this.coyoteSteps = 0;
     this.grounded = false;
     this.wasGrounded = false;
     this.jumpHeld = false;
     this.jumpConsumed = false;
+    this.jumpStartTick = -1;
 
-    this.dashTimerMs = 0;
-    this.dashCooldownMs = 0;
-    this.dashDir = 1;
+    this.dashStepsRemaining = 0;
+    this.dashCooldownSteps = 0;
+    this.dashDirX = 1;
+    this.dashDirY = 0;
     this.dashActive = false;
+    /** True when the dash cooldown has expired (HUD + body glow). */
+    this.dashReady = true;
+    this.dashStartedTick = -1;
+
+    /** Tumble from a heavy knockback (spec 2.8). */
+    this.tumbleSteps = 0;
+    this.tumbleLockoutSteps = 0;
+    /** Radians per step, sign from the hit direction; chunk 5 spins the sprite. */
+    this.tumbleSpin = 0;
+    this.stumbleSteps = 0;
+
+    /** Material currently underfoot (spec 2.4). */
+    this.groundMaterial = 'wood';
+    this.groundProfile = null;
+    this.groundBody = null;
+    this.groundAngle = 0;
+    this.slopeAccel = 0;
+    /** Landing speed, exposed for chunk 5 squash and dust. */
+    this.landingSpeed = 0;
+    this.velocityX = 0;
+    this.velocityY = 0;
+
+    /** Knockback direction, used to seed tumbleSpin. */
+    this._knockDirX = 0;
 
     this.invulnMs = 0;
     this.hurtFlashMs = 0;
@@ -124,15 +159,30 @@ export class Fighter {
     this.canAct = false;
     this.aimUp = false;
     this.crouching = false;
-    this.jumpBufferMs = 0;
-    this.coyoteMs = 0;
+    this.jumpBufferSteps = 0;
+    this.coyoteSteps = 0;
+    this.state = 'AIRBORNE';
+    this.tumbleSteps = 0;
+    this.tumbleLockoutSteps = 0;
+    this.tumbleSpin = 0;
+    this.stumbleSteps = 0;
+    this.groundMaterial = 'wood';
+    this.groundProfile = null;
+    this.groundBody = null;
+    this.groundAngle = 0;
+    this.slopeAccel = 0;
+    this.landingSpeed = 0;
+    this.dashReady = true;
+    this.velocityX = 0;
+    this.velocityY = 0;
     this.grounded = false;
     this.wasGrounded = false;
     this.jumpHeld = false;
     this.jumpConsumed = false;
-    this.dashTimerMs = 0;
-    this.dashCooldownMs = 0;
+    this.dashStepsRemaining = 0;
+    this.dashCooldownSteps = 0;
     this.dashActive = false;
+    this._dashExitPending = false;
     this.invulnMs = 0;
     this.hurtFlashMs = 0;
     this.hitStunMs = 0;
@@ -151,11 +201,12 @@ export class Fighter {
       frictionStatic: FIGHTER_PHYSICS.FRICTION_STATIC,
       frictionAir: FIGHTER_PHYSICS.FRICTION_AIR,
       restitution: FIGHTER_PHYSICS.RESTITUTION,
-      density: FIGHTER_PHYSICS.DENSITY,
+      // Spec 2.9: fighter mass is exactly 10, never derived from area x density.
+      mass: FIGHTER_PHYSICS.MASS,
       // Fighters never tip over: they are upright characters, not debris.
       // Knockback expresses through translation + angular wobble on the sprite.
       inertia: Infinity,
-      sleepThreshold: 90,
+      sleepThreshold: PHYSICS_CONFIG.SLEEP_THRESHOLD,
       collisionFilter: {
         category: COLLISION.FIGHTER,
         mask: COLLISION_MASKS.FIGHTER,
@@ -196,135 +247,153 @@ export class Fighter {
    * Fixed-tick update. Called by ArenaScene from PhysicsManager.onStep, so the
    * controller runs exactly 60 times per second right before the solver.
    */
+  /**
+   * One fixed 60 Hz step of fighter control (spec 2.5 - 2.8).
+   *
+   * Timing is counted in STEPS, never milliseconds, so the result is identical
+   * at 30, 60 and 144 FPS (acceptance test 4).
+   *
+   * Order: timers -> ground probe -> jump buffer -> dash -> horizontal velocity
+   * -> jump/cut -> gravity modifiers -> clamp. Vertical velocity is only ever
+   * changed by jump, dash and this method's gravity modifiers; the controller
+   * never teleports the body.
+   */
   updateTick(tick, dt) {
     if (!this.body) return;
     const intent = this.$.input.getIntent(this.playerId);
     this._intent = intent;
+    const P = FIGHTER_PHYSICS;
 
-    // Timers.
-    this.dashCooldownMs = Math.max(0, this.dashCooldownMs - dt);
+    // ---- Step timers -------------------------------------------------
+    this.dashCooldownSteps = Math.max(0, this.dashCooldownSteps - 1);
+    this.jumpBufferSteps = Math.max(0, this.jumpBufferSteps - 1);
+    this.coyoteSteps = Math.max(0, this.coyoteSteps - 1);
+    this.tumbleLockoutSteps = Math.max(0, this.tumbleLockoutSteps - 1);
+    if (this.tumbleSteps > 0) this.tumbleSteps -= 1;
+    if (this.stumbleSteps > 0) this.stumbleSteps -= 1;
+    this.dashReady = this.dashCooldownSteps <= 0;
+
+    // Wall-clock timers stay in ms: they are presentation, not movement.
     this.hitStunMs = Math.max(0, this.hitStunMs - dt);
     this.invulnMs = Math.max(0, this.invulnMs - dt);
     this.hurtFlashMs = Math.max(0, this.hurtFlashMs - dt);
-    this.jumpBufferMs = Math.max(0, this.jumpBufferMs - dt);
-    this.coyoteMs = Math.max(0, this.coyoteMs - dt);
-    this.dashTimerMs = Math.max(0, this.dashTimerMs - dt);
     this.shieldTimerMs = Math.max(0, this.shieldTimerMs - dt);
     this.hasShield = this.shieldTimerMs > 0;
 
     const body = this.body;
+    // A fighter is never allowed to sleep: it is always under player control.
+    this._wake();
     const v = body.velocity;
 
-    // ---- Ground probe (coyote time) ----
+    // ---- Ground probe: material + slope + normal validation ----------
     this.wasGrounded = this.grounded;
-    this.grounded = this._probeGround(tick);
+    const ground = this._probeGround(tick);
+    this.grounded = ground.grounded;
+    this.groundMaterial = ground.material;
+    this.groundProfile = ground.profile;
+    this.groundBody = ground.body;
+    this.groundAngle = ground.angle;
+    this.slopeAccel = ground.slopeAccel;
+
     if (this.grounded) {
-      this.coyoteMs = FIGHTER_PHYSICS.COYOTE_MS;
+      // Coyote time: refreshed every step we are actually on the floor.
+      this.coyoteSteps = P.COYOTE_STEPS;
       if (!this.wasGrounded) this._onLand(v);
     }
+
+    // Expose movement state for the visual body (chunk 5) and HUD.
+    if (this.eliminated) this.state = 'AIRBORNE';
+    else if (this.tumbleSteps > 0) this.state = 'TUMBLING';
+    else if (this.dashStepsRemaining > 0) this.state = 'DASHING';
+    else if (this.grounded) this.state = 'GROUNDED';
+    else this.state = 'AIRBORNE';
+
+    this.velocityX = v.x;
+    this.velocityY = v.y;
 
     if (!this.canAct || this.eliminated) {
       this._syncVisuals(dt);
       return;
     }
 
-    // ---- Jump buffering ----
-    if (intent.jumpPressed) this.jumpBufferMs = FIGHTER_PHYSICS.JUMP_BUFFER_MS;
+    // ---- Jump buffering ---------------------------------------------
+    if (intent.jumpPressed) this.jumpBufferSteps = P.JUMP_BUFFER_STEPS;
 
-    // ---- Horizontal movement ----
-    const maxSpeed = FIGHTER_PHYSICS.MAX_RUN_SPEED;
-    const moveX = intent.moveX;
-    const speedScale = this.crouching ? 0.45 : 1;
+    // ---- Dash --------------------------------------------------------
+    const wantsDash = intent.dashPressed && this.dashCooldownSteps <= 0 && !this.dashActive;
+    if (wantsDash) this._startDash(intent, tick);
 
-    if (this.dashTimerMs <= 0) {
-      if (moveX !== 0) {
-        this.facing = moveX;
-        const accel = (this.grounded ? FIGHTER_PHYSICS.GROUND_ACCEL : FIGHTER_PHYSICS.AIR_ACCEL) * speedScale;
-        this.scene.matter.body.setVelocity(body, {
-          x: clamp(v.x + moveX * accel, -maxSpeed * speedScale, maxSpeed * speedScale),
-          y: v.y,
-        });
-      } else {
-        // Deceleration.
-        const decel = this.grounded ? FIGHTER_PHYSICS.GROUND_DECEL : FIGHTER_PHYSICS.AIR_DECEL;
-        let nx = v.x;
-        if (Math.abs(nx) <= decel) nx = 0;
-        else nx -= Math.sign(nx) * decel;
-        this.scene.matter.body.setVelocity(body, { x: nx, y: v.y });
-      }
+    // ---- Horizontal movement ----------------------------------------
+    // During a dash the dash owns velocity; otherwise the controller drives it.
+    // `dashActive` is authoritative: it stays true through the exit step so the
+    // controller cannot overwrite the exit momentum.
+    if (this.dashActive) {
+      this._updateDash(v, P, intent);
+    } else {
+      this._applyHorizontal(intent, v, P);
     }
 
-    // ---- Jump ----
-    const canJump = this.coyoteMs > 0 && this.jumpBufferMs > 0 && this.dashTimerMs <= 0;
+    // ---- Jump / variable height -------------------------------------
+    const canJump =
+      this.coyoteSteps > 0 &&
+      this.jumpBufferSteps > 0 &&
+      !this.dashActive &&
+      this.tumbleSteps <= 0;
+
     if (canJump) {
-      this.scene.matter.body.setVelocity(body, { x: v.x, y: FIGHTER_PHYSICS.JUMP_VELOCITY });
-      this.jumpBufferMs = 0;
-      this.coyoteMs = 0;
+      this._setVelocity(v.x, P.JUMP_VELOCITY);
+      this.jumpBufferSteps = 0;
+      this.coyoteSteps = 0;
       this.grounded = false;
       this.jumpConsumed = true;
+      this.jumpStartTick = tick;
       this._squash = -0.18;
       this.$.audio.play('jump');
       this.$.effects.debrisPuff(this.x, this.y + 20, 'fx_smoke', 3);
     }
-    // Variable height: releasing jump early cuts upward speed.
-    if (this.jumpConsumed && !intent.jumpHeld && v.y < 0) {
-      this.scene.matter.body.setVelocity(body, {
-        x: v.x,
-        y: v.y * FIGHTER_PHYSICS.JUMP_CUT_MULT + 0.2,
-      });
+
+    // Jump cut: releasing early clamps upward velocity for a ~1 tile hop.
+    if (this.jumpConsumed && !intent.jumpHeld && v.y < P.JUMP_CUT_VELOCITY) {
+      this._setVelocity(v.x, P.JUMP_CUT_VELOCITY);
       this.jumpConsumed = false;
     }
     if (v.y >= 0) this.jumpConsumed = false;
 
-    // ---- Dash ----
-    if (intent.dashPressed && this.dashCooldownMs <= 0 && this.dashTimerMs <= 0) {
-      const dir = moveX !== 0 ? moveX : this.facing;
-      this.dashDir = dir;
-      this.facing = dir;
-      this.dashTimerMs = FIGHTER_PHYSICS.DASH_MS;
-      this.dashCooldownMs = FIGHTER_PHYSICS.DASH_COOLDOWN_MS;
-      this.dashActive = true;
-      this.invulnMs = Math.max(this.invulnMs, FIGHTER_PHYSICS.DASH_MS);
-      this.scene.matter.body.setVelocity(body, {
-        x: dir * FIGHTER_PHYSICS.DASH_VELOCITY,
-        y: this.grounded ? Math.min(v.y, 0) : v.y * 0.35,
-      });
-      this._squash = 0.22;
-      this.$.audio.play('dash');
-      this.$.effects.debrisPuff(this.x - dir * 14, this.y + 16, 'fx_smoke', 5);
-      this.$.effects.shake(0.8);
-    }
-    if (this.dashTimerMs > 0) {
-      // Slight gravity relief + horizontal fade at the tail of the dash.
-      const t = this.dashTimerMs / FIGHTER_PHYSICS.DASH_MS;
-      this.scene.matter.body.setVelocity(body, {
-        x: this.dashDir * FIGHTER_PHYSICS.DASH_VELOCITY * (0.55 + 0.45 * t),
-        y: v.y * (FIGHTER_PHYSICS.DASH_GRAVITY_SCALE + (1 - FIGHTER_PHYSICS.DASH_GRAVITY_SCALE) * (1 - t)),
-      });
-    } else {
-      this.dashActive = false;
+    // ---- Ledge forgiveness (spec 2.6) --------------------------------
+    // Jumping at a lip whose top is a few px above the feet: nudge up onto it
+    // instead of bonking the corner and falling back down.
+    this._applyLedgeForgiveness(P);
+
+    // ---- Gravity modifiers: fall weight + apex hang + tumble ---------
+    this._applyGravityModifiers(v, intent, P);
+
+    // ---- Slope -------------------------------------------------------
+    // Spec 2.4: standing still on a slope means sliding.
+    if (this.grounded && Math.abs(this.slopeAccel) > 0.001 && !this.dashActive) {
+      this._setVelocity(v.x + this.slopeAccel, v.y);
     }
 
-    // ---- Crouch / aim ----
+    // ---- Crouch / aim ------------------------------------------------
     this.crouching = intent.aimDown && this.grounded;
     this.aimUp = intent.jumpHeld && !this.crouching && !this.grounded;
-    const airborne = !this.grounded;
     this.aimAngle = resolveAimAngle({
       facing: this.facing,
       aimUp: this.aimUp,
       aimDown: this.crouching,
-      airborne: airborne && intent.jumpHeld,
+      airborne: !this.grounded && intent.jumpHeld,
     });
+    // Chunk 3 hook: a unit vector, not an angle, for projectile spawning.
+    this.aimDirection = { x: Math.cos(this.aimAngle), y: Math.sin(this.aimAngle) };
 
-    // ---- Facing ----
-    if (moveX !== 0 && this.dashTimerMs <= 0) this.facing = moveX;
+    // ---- Facing ------------------------------------------------------
+    if (intent.moveX !== 0 && !this.dashActive) this.facing = intent.moveX;
 
-    // ---- Fall speed clamp ----
-    if (v.y > FIGHTER_PHYSICS.MAX_FALL_SPEED) {
-      this.scene.matter.body.setVelocity(body, { x: v.x, y: FIGHTER_PHYSICS.MAX_FALL_SPEED });
+    // ---- Terminal fall speed ----------------------------------------
+    if (v.y > P.MAX_FALL_SPEED) {
+      this._setVelocity(v.x, P.MAX_FALL_SPEED);
     }
 
-    // ---- Footstep dust ----
+    // ---- Footstep dust ----------------------------------------------
     if (this.grounded && Math.abs(v.x) > 2.4) {
       this._footstepTimer -= dt;
       if (this._footstepTimer <= 0) {
@@ -336,33 +405,318 @@ export class Fighter {
     this._syncVisuals(dt);
   }
 
-  /** Ground detection via a thin Matter sensor ray downward. */
-  _probeGround(tick) {
-    if (!this.body) return false;
-    const x = this.body.position.x;
-    const y = this.body.position.y;
-    const halfH = FIGHTER_PHYSICS.HEIGHT / 2;
-    const halfW = FIGHTER_PHYSICS.WIDTH / 2;
-    const fromY = y + halfH - 2;
-    const toY = y + halfH + FIGHTER_PHYSICS.GROUND_PROBE;
-    const bodies = this.$.world.groundBodies;
-    if (!bodies || bodies.length === 0) return false;
-    // Use Matter's ray against static terrain + blocks (robust; blocks can move).
-    const collisions = this.scene.matter.query.ray(
-      bodies,
-      { x: x - halfW * 0.6, y: fromY },
-      { x: x - halfW * 0.6, y: toY },
-      2,
-    );
-    const rightHits = this.scene.matter.query.ray(
-      bodies,
-      { x: x + halfW * 0.6, y: fromY },
-      { x: x + halfW * 0.6, y: toY },
-      2,
-    );
-    void tick;
-    return collisions.length > 0 || rightHits.length > 0;
+  /**
+   * Horizontal acceleration/deceleration, scaled by the material underfoot.
+   *
+   * Wood is the baseline. Ice multiplies run acceleration by 0.55 and stopping
+   * by 0.12, which is what produces the 4-tile slide. Snow caps top speed at
+   * 0.85. The body itself has zero friction, so ALL ground feel comes from here.
+   */
+  _applyHorizontal(intent, v, P) {
+    const body = this.body;
+    const profile = this.groundProfile;
+    const moveX = intent.moveX;
+
+    // Material multipliers (spec 2.4). Airborne uses neutral multipliers.
+    const runMult = this.grounded ? (profile?.runAccel ?? 1) : 1;
+    const stopMult = this.grounded ? (profile?.stopDecel ?? 1) : 1;
+    const speedMult = this.grounded ? (profile?.maxSpeed ?? 1) : 1;
+
+    const crouchMult = this.crouching ? P.CROUCH_SCALE : 1;
+    const tumbleMult = this.tumbleSteps > 0 ? P.TUMBLE_AIR_ACCEL_MULT : 1;
+    const stumbleMult = this.stumbleSteps > 0 ? P.STUMBLE_ACCEL_MULT : 1;
+    const maxSpeed = P.MAX_RUN_SPEED * speedMult * crouchMult;
+
+    if (moveX !== 0) {
+      // Turnaround is sharper than starting from rest.
+      const reversing = Math.sign(v.x) !== 0 && Math.sign(v.x) !== Math.sign(moveX);
+      const baseAccel = this.grounded
+        ? (reversing ? P.TURN_ACCEL : P.GROUND_ACCEL) * runMult
+        : P.AIR_ACCEL * tumbleMult;
+
+      const accel = baseAccel * crouchMult * stumbleMult;
+      const next = clamp(v.x + moveX * accel, -maxSpeed, maxSpeed);
+      this._setVelocity(next, v.y);
+      return;
+    }
+
+    // No input: decelerate on the ground, preserve momentum in the air.
+    if (this.grounded) {
+      const decel = P.GROUND_DECEL * stopMult * stumbleMult;
+      let nx = v.x;
+      if (Math.abs(nx) <= decel) nx = 0;
+      else nx -= Math.sign(nx) * decel;
+      this._setVelocity(nx, v.y);
+    } else {
+      this._setVelocity(v.x * P.AIR_DRAG, v.y);
+    }
   }
+
+  /** Begin a dash: eight-way from held keys, facing if none (spec 2.7). */
+  _startDash(intent, tick) {
+    const P = FIGHTER_PHYSICS;
+    let dx = intent.moveX ?? 0;
+    let dy = intent.moveY ?? 0;
+
+    // 8-way: snap the raw input onto the nearest of the eight directions.
+    if (P.DASH_AIM_SNAP && (dx !== 0 || dy !== 0)) {
+      const ax = Math.abs(dx);
+      const ay = Math.abs(dy);
+      // Collapse to a valid 8-way vector (diagonals are equal-length).
+      dx = ax > 0 ? Math.sign(dx) : 0;
+      dy = ay > 0 ? Math.sign(dy) : 0;
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len;
+      dy /= len;
+    } else if (dx === 0 && dy === 0) {
+      dx = this.facing;
+      dy = 0;
+    }
+
+    const body = this.body;
+    this.dashDirX = dx;
+    this.dashDirY = dy;
+    this.dashStepsRemaining = P.DASH_STEPS;
+    this.dashActive = true;
+    this._dashExitPending = false;
+    this.dashStartedTick = tick;
+    /**
+     * Cooldown starts when the dash ENDS (spec 2.7), so it is set on the exit
+     * step, not here. Starting it now would make a dash available 9 steps early.
+     */
+    this.dashCooldownSteps = 0;
+    this.dashReady = false;
+    if (dx !== 0) this.facing = Math.sign(dx);
+
+    // Dash cancels a tumble (spec 2.8) and suspends gravity (spec 2.7).
+    this.tumbleSteps = 0;
+    this.tumbleSpin = 0;
+    this.stumbleSteps = 0;
+    this._setVelocity(dx * P.DASH_SPEED, dy * P.DASH_SPEED);
+
+    this._squash = 0.22;
+    this.$.audio.play('dash');
+    this.$.effects.debrisPuff(this.x - dx * 14, this.y + 16, 'fx_smoke', 5);
+    this.$.effects.shake(0.8);
+    this.$.events?.emit?.('fighter:dashStarted', {
+      playerId: this.playerId,
+      dirX: dx,
+      dirY: dy,
+      x: this.x,
+      y: this.y,
+    });
+  }
+
+  /**
+   * Hold dash velocity for exactly DASH_STEPS steps (15 x 9 = 135 px), then hand
+   * back 55% of that speed capped at 8 px/step on the following step.
+   *
+   * The exit step is part of the dash (dashActive stays true) so the movement
+   * controller cannot immediately overwrite the exit momentum with air drag.
+   */
+  _updateDash(v, P, intent) {
+    const body = this.body;
+
+    if (this.dashStepsRemaining > 0) {
+      // Constant velocity: gravity is suspended for the whole dash.
+      this._setVelocity(this.dashDirX * P.DASH_SPEED, this.dashDirY * P.DASH_SPEED);
+      this.dashStepsRemaining -= 1;
+      if (this.dashStepsRemaining === 0) this._dashExitPending = true;
+      return;
+    }
+
+    // Exit step: keep a fraction of the speed, then hand control back.
+    const exitSpeed = Math.min(P.DASH_SPEED * P.DASH_EXIT_MULT, P.DASH_EXIT_CAP);
+    this._setVelocity(this.dashDirX * exitSpeed, this.dashDirY * exitSpeed);
+    this.dashActive = false;
+    this._dashExitPending = false;
+    // 1.6s (96 steps) from the end of the dash.
+    this.dashCooldownSteps = P.DASH_COOLDOWN_STEPS;
+    void intent;
+  }
+
+  /**
+   * Corner correction + ledge forgiveness (spec 2.6).
+   *
+   * Two related 6 px mercies that stop a jump from failing for reasons the
+   * player cannot see:
+   *
+   *   CORNER CORRECTION  Rising with the head clipped into a tile corner by up
+   *                      to 6 px: slide sideways so the fighter clears it
+   *                      instead of stopping dead.
+   *
+   *   LEDGE FORGIVENESS  Falling with the feet within 6 px of a ledge top:
+   *                      snap up onto it rather than slipping past the edge.
+   *
+   * Both are position nudges of at most 6 px, which is under a body-width and
+   * cannot be used to teleport through anything.
+   */
+  _applyLedgeForgiveness(P) {
+    const body = this.body;
+    if (!body || this.dashActive) return;
+    const v = body.velocity;
+
+    // --- Corner correction while rising into a ceiling corner ---
+    if (v.y < -0.5) {
+      const headY = body.position.y - P.HEIGHT / 2;
+      const probeX = body.position.x + this.facing * (P.WIDTH / 2 + 1);
+      // Is there a solid face just above the head on the leading side?
+      const blocker = this._solidAt(probeX, headY, P.CORNER_CORRECTION_PX);
+      if (blocker) {
+        // Nudge AWAY from the face, along x, and keep the vertical motion.
+        const away = this.facing * -0.9;
+        this.scene.matter.body.setPosition(body, {
+          x: body.position.x + away,
+          y: body.position.y,
+        });
+        this._setVelocity(v.x + away * 0.5, v.y);
+      }
+      return;
+    }
+
+    // --- Ledge forgiveness while falling near a lip ---
+    if (v.y > 0 && !this.grounded) {
+      const footY = body.position.y + P.HEIGHT / 2;
+      const aheadX = body.position.x + this.facing * (P.WIDTH / 2 + 2);
+      const surfaceY = this._surfaceTopNear(aheadX, footY, P.LEDGE_FORGIVENESS_PX);
+      if (surfaceY !== null) {
+        this.scene.matter.body.setPosition(body, {
+          x: body.position.x + this.facing * 1.5,
+          y: surfaceY - P.HEIGHT / 2 - 0.5,
+        });
+        this._setVelocity(v.x, 0);
+      }
+    }
+  }
+
+  /** Static terrain occupying a small box, or null. */
+  _solidAt(x, y, tolerance) {
+    const bodies = [...(this.$.world.groundBodies ?? []), ...(this.$.world.standableBodies ?? [])];
+    for (const other of bodies) {
+      const bx = other.bounds;
+      if (x < bx.min.x - tolerance || x > bx.max.x + tolerance) continue;
+      if (y < bx.min.y - tolerance || y > bx.max.y + tolerance) continue;
+      return other;
+    }
+    return null;
+  }
+
+  /**
+   * Top surface y of terrain whose top edge is within `tolerance` px below the
+   * feet at the probe column, or null.
+   */
+  _surfaceTopNear(x, footY, tolerance) {
+    const bodies = this.$.world.groundBodies ?? [];
+    let best = null;
+    for (const other of bodies) {
+      const bx = other.bounds;
+      if (x < bx.min.x || x > bx.max.x) continue;
+      const top = bx.min.y;
+      // Only a surface at or just below the feet counts.
+      if (top >= footY - tolerance && top <= footY + tolerance) {
+        if (best === null || top < best) best = top;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Weighted falls, apex hang and tumble hold (spec 2.5).
+   *
+   * Vertical velocity is nudged rather than set, so jump arcs and knockback
+   * both stay physical.
+   */
+  _applyGravityModifiers(v, intent, P) {
+    const body = this.body;
+
+    // Dash suspends gravity entirely.
+    if (this.dashActive) return;
+
+    const gravity = P.SLOPE_GRAVITY; // 0.55 px/step^2
+
+    // Terminal velocity: only ever clamps a FALLING body.
+    if (v.y >= P.MAX_FALL_SPEED) {
+      this._setVelocity(v.x, P.MAX_FALL_SPEED);
+      return;
+    }
+
+    if (this.grounded) return;
+
+    /**
+     * Gravity modifiers. Matter already applied `gravity` this step, so these
+     * adjust the delta: apex hang subtracts, weighted fall adds.
+     *
+     * Apex hang only while RISING slowly with jump held (spec 2.5): it must not
+     * slow a fall, or the arc gets floaty on the way down.
+     */
+    const nearApex = v.y < 0 && Math.abs(v.y) < P.APEX_VELOCITY_WINDOW && intent.jumpHeld;
+    if (nearApex) {
+      this._setVelocity(v.x, v.y + gravity * (P.APEX_GRAVITY_MULT - 1));
+      return;
+    }
+
+    // Fall gravity: heavier once descending.
+    if (v.y > 0) {
+      this._setVelocity(v.x, v.y + gravity * (P.FALL_GRAVITY_MULT - 1));
+    }
+
+    // Tumble spin decays; exposed for the visual body (chunk 5).
+    if (this.tumbleSteps > 0) this.tumbleSpin *= 0.985;
+    else this.tumbleSpin = 0;
+  }
+
+  /**
+   * Ground detection + material classification (spec 2.4 / 2.6).
+   *
+   * Uses a three-point foot probe so narrow ledges are caught and seams do not
+   * drop a fighter through. Returns the full GroundInfo record: material,
+   * slope angle, contact normal and whether the surface is dynamic.
+   *
+   * Standing on a crate/plank/piano counts as grounded, and that body's velocity
+   * is inherited below.
+   */
+  _probeGround(tick) {
+    this._groundTick = tick;
+    if (!this.body) {
+      return {
+        grounded: false,
+        body: null,
+        material: 'wood',
+        profile: null,
+        angle: 0,
+        normalX: 0,
+        normalY: -1,
+        slopeAccel: 0,
+        dynamic: false,
+      };
+    }
+
+    const world = this.$.world;
+    // Terrain plus any dynamic body a fighter could stand on.
+    const candidates = [
+      ...(world.groundBodies ?? []),
+      ...(world.standableBodies ?? []),
+    ];
+
+    const info = queryGround(this.scene, this.$.physics, this.body, candidates, {
+      halfWidth: FIGHTER_PHYSICS.WIDTH / 2,
+      halfHeight: FIGHTER_PHYSICS.HEIGHT / 2,
+      probe: FIGHTER_PHYSICS.FOOT_PROBE_PX,
+    });
+
+    // Standing on a moving body inherits its velocity (spec 2.6), so a fighter
+    // on a sliding plank rides it instead of being dragged off.
+    if (info.grounded && info.dynamic && info.body) {
+      const bodyVel = info.body.velocity;
+      if (bodyVel && Math.abs(bodyVel.x) > 0.01) {
+        const v = this.body.velocity;
+            this._setVelocity(v.x + bodyVel.x * 0.35, v.y);
+      }
+    }
+
+    return info;
+  }
+
 
   _onLand(velocity) {
     if (velocity.y > 7) {
@@ -377,20 +731,76 @@ export class Fighter {
   /*  Damage reactions                                                  */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Write velocity to the Matter body, waking it first.
+   *
+   * Matter skips integration for sleeping bodies, and `Body.setVelocity` does
+   * not wake them. Without this a fighter that settled for SLEEP_THRESHOLD steps
+   * would ignore the controller entirely: velocity is written, nothing moves.
+   */
+  _setVelocity(x, y) {
+    if (!this.body) return;
+    this._wake();
+    this.scene.matter.body.setVelocity(this.body, { x, y });
+  }
+
+  /**
+   * Wake a sleeping fighter body.
+   *
+   * Matter marks a body asleep after SLEEP_THRESHOLD steps of near-zero motion
+   * and then stops integrating it entirely — no gravity, no collision response.
+   * A fighter is an active agent, so it must never stay asleep: without this a
+   * standing fighter ignores every input and the ground probe stops hitting.
+   *
+   * Props and debris DO sleep; that is the point of the 45-step threshold.
+   */
+  _wake() {
+    const body = this.body;
+    if (!body?.isSleeping) return;
+    this.scene.matter.sleeping?.set?.(body, false);
+    // Fallback for builds where the sleeping module is not reachable.
+    if (body.isSleeping) {
+      body.isSleeping = false;
+      body.sleepCounter = 0;
+    }
+  }
+
   /** Called by CombatManager after maths — applies knockback + feedback. */
-  applyHitReaction({ damage = 0, knockbackX = 0, knockbackY = 0, hitPoint = null, type = 'generic', attackerId = 0, isSelfDamage = false }) {
+  applyHitReaction({
+    damage = 0,
+    knockbackX = 0,
+    knockbackY = 0,
+    hitPoint = null,
+    type = 'generic',
+    attackerId = 0,
+    isSelfDamage = false,
+    /** Result of CombatManager.composeKnockback — already HP-scaled + DI'd. */
+    launch = null,
+  } = {}) {
     if (!this.body || this.eliminated) return;
     void hitPoint;
     void attackerId;
     if (this.invulnMs > 0 && !isSelfDamage) return;
 
-    // Matter-native knockback: additive velocity change scaled by inverse mass.
     const body = this.body;
-    const knockScale = 1 / Math.max(0.4, body.mass * 12);
-    this.scene.matter.body.setVelocity(body, {
-      x: body.velocity.x + knockbackX * knockScale,
-      y: body.velocity.y + knockbackY * knockScale * 0.6,
-    });
+
+    if (launch) {
+      // Velocity was composed by CombatManager against this fighter's pre-hit
+      // momentum, so it is applied, not added (spec 2.8 rule 3).
+      this._setVelocity(launch.x, launch.y);
+      this._applyLaunchState(launch);
+    } else {
+      // Legacy direct knockback (explosions, self-damage, weapon recoil paths).
+      const knockScale = 1 / Math.max(0.4, body.mass * 12);
+      const kx = knockbackX * knockScale;
+      const ky = knockbackY * knockScale * 0.6;
+      this._setVelocity(body.velocity.x + kx, body.velocity.y + ky);
+      this._applyLaunchState({
+        magnitude: Math.hypot(kx, ky),
+        tumble: false,
+        stumble: false,
+      });
+    }
     if (!isSelfDamage) {
       // Tiny angular wobble for readability (inertia is Infinity, so this is
       // visual-only; it never tips the collider).
@@ -398,6 +808,31 @@ export class Fighter {
       this.hurtFlashMs = type === 'explosion' ? 180 : 110;
       this.hitStunMs = type === 'explosion' ? 190 : 90;
       this._applyHurtTint();
+    }
+  }
+
+  /**
+   * Enter TUMBLING or STUMBLE from a launch (spec 2.8).
+   *
+   * Tumble lasts min(600ms, magnitude*40ms) and a new tumble cannot begin until
+   * 300ms after the previous one ended. That lockout is what stops a rapid
+   * multi-hit from keeping a fighter permanently helpless.
+   */
+  _applyLaunchState(launch) {
+    const P = FIGHTER_PHYSICS;
+    if (this.tumbleLockoutSteps > 0 && this.tumbleSteps <= 0) return;
+
+    if (launch.tumble) {
+      const steps = Math.min(P.TUMBLE_MAX_STEPS, Math.round(launch.magnitude * (P.TUMBLE_MS_PER_UNIT / (1000 / 60))));
+      this.tumbleSteps = Math.max(this.tumbleSteps, steps);
+      this.tumbleLockoutSteps = steps + P.TUMBLE_LOCKOUT_STEPS;
+      // Spin direction follows the launch; the visual body reads this.
+      this.tumbleSpin = (this._knockDirX || 1) * 0.22;
+      this.state = 'TUMBLING';
+      this.stumbleSteps = 0;
+    } else if (launch.stumble) {
+      this.stumbleSteps = P.STUMBLE_STEPS;
+      if (this.tumbleSteps <= 0) this.state = 'GROUNDED';
     }
   }
 
@@ -417,10 +852,7 @@ export class Fighter {
   applyRecoil(recoil = { x: 0, y: 0 }) {
     if (!this.body || this.eliminated) return;
     const body = this.body;
-    this.scene.matter.body.setVelocity(body, {
-      x: body.velocity.x + recoil.x,
-      y: body.velocity.y + recoil.y,
-    });
+    this._setVelocity(body.velocity.x + recoil.x, body.velocity.y + recoil.y);
   }
 
   /** KO presentation: X-eyes, ragdoll tumble, directional impulse. */

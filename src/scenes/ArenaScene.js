@@ -6,6 +6,7 @@ import { InputManager } from '../systems/InputManager.js';
 import { EffectsManager } from '../systems/EffectsManager.js';
 import { AudioManager } from '../systems/AudioManager.js';
 import { CombatManager } from '../systems/CombatManager.js';
+import { ContactManager } from '../systems/ContactManager.js';
 import { WeaponManager } from '../systems/WeaponManager.js';
 import { ProjectileSystem } from '../systems/ProjectileSystem.js';
 import { DestructionManager } from '../systems/DestructionManager.js';
@@ -93,6 +94,13 @@ export class ArenaScene extends Phaser.Scene {
       round: null, // wired below
     }).init();
 
+    this._contact = new ContactManager(this, {
+      physics: this._physics,
+      combat: this._combat,
+      effects: this._effects,
+      audio: this._audio,
+    }).init();
+
     this._projectiles = new ProjectileSystem(this, {
       physics: this._physics,
       combat: this._combat,
@@ -170,6 +178,18 @@ export class ArenaScene extends Phaser.Scene {
           });
         }
       }
+    });
+
+    /**
+     * Heavy-object contacts run AFTER the solver, so overlap depths and
+     * relative speeds are the resolved ones rather than the pre-step guesses.
+     */
+    this._physics.onStep(() => {
+      // Approach speeds must be sampled BEFORE the solver stops the bodies.
+      this._contact.capturePreStep(this._fighters);
+    });
+    this._physics.onAfterStep((tick) => {
+      this._contact.update(tick, this._fighters);
     });
 
     // Smash-style edge arrows keep a fighter trackable once they fall past the
@@ -305,6 +325,10 @@ export class ArenaScene extends Phaser.Scene {
         crouch: fighter.crouching ? 1 : 0,
       });
     }
+    // Props follow their bodies at render rate. Without this a rolling boulder
+    // leaves its sprite behind; the body is authoritative.
+    this._arena?.syncProps?.();
+
     this._banner?.update?.(dt);
     this._offScreen?.update(this._fighters);
     this._ghostKeycaps?.update(this._fighters, dt);
@@ -339,6 +363,7 @@ export class ArenaScene extends Phaser.Scene {
     this._round?.destroy();
     this._projectiles?.destroy();
     this._weapons?.destroy();
+    this._contact?.destroy();
     this._combat?.destroy();
     this._destruction?.destroy();
     this._arena?.destroy();

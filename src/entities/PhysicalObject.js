@@ -1,4 +1,4 @@
-import { COLLISION, COLLISION_MASKS } from '../config/physicsConfig.js';
+import { COLLISION, COLLISION_MASKS, getObjectPreset } from '../config/physicsConfig.js';
 
 /**
  * PHYSICAL OBJECT — shared base for every Matter-backed thing in the world.
@@ -18,6 +18,22 @@ import { COLLISION, COLLISION_MASKS } from '../config/physicsConfig.js';
  * Subclasses must implement `create()`, `reset(state)` and `destroy()`, and are
  * expected to call `super.destroy()`.
  */
+/**
+ * Body tag -> collision category. Props are HEAVY in the spec's table; the
+ * 'prop' tag is kept because arena and projectile code already emits it.
+ */
+const CATEGORY_FOR_KIND = Object.freeze({
+  fighter: COLLISION.FIGHTER,
+  block: COLLISION.BLOCK,
+  projectile: COLLISION.PROJECTILE,
+  prop: COLLISION.HEAVY,
+  heavy: COLLISION.HEAVY,
+  pickup: COLLISION.PICKUP,
+  debris: COLLISION.DEBRIS,
+  lattice: COLLISION.LATTICE,
+  cage: COLLISION.CAGE,
+});
+
 export class PhysicalObject {
   /**
    * @param {Phaser.Scene} scene
@@ -31,8 +47,8 @@ export class PhysicalObject {
 
     /** @type {any|null} Matter body */
     this.body = null;
-    /** Category used for collision filtering. */
-    this.category = COLLISION[kind?.toUpperCase?.()] ?? COLLISION.PROP;
+    /** Category used for collision filtering. `prop` maps onto HEAVY. */
+    this.category = CATEGORY_FOR_KIND[kind] ?? COLLISION.HEAVY;
     this.active = false;
   }
 
@@ -45,15 +61,42 @@ export class PhysicalObject {
     this.body = body;
     body.ffKind = this.kind;
     body.ffOwner = meta.ownerId ?? body.ffOwner ?? 0;
+    /**
+     * Material tag drives the fighter's foot-sensor read (spec 2.4) and the
+     * debris tint. Static terrain is tagged by the arena builder; props tag
+     * themselves from their preset.
+     */
+    if (meta.material) body.ffMaterial = meta.material;
+    if (meta.preset) {
+      body.ffPreset = meta.preset;
+      body.ffMass = getObjectPreset(meta.preset).mass;
+    }
     this.$.physics?.addBody?.(body, { kind: meta.kind ?? this.kind });
     return body;
   }
 
+  /**
+   * Apply an explicit preset mass (spec 2.9).
+   *
+   * Called after the Matter shape exists. Mass is set, never computed, so a
+   * 30 px boulder still outweighs a 58 px crate. `Matter.Body.setMass` rescales
+   * the inertia tensor to match.
+   */
+  _applyPresetMass(body, presetName) {
+    const preset = getObjectPreset(presetName);
+    const MatterBody = this.scene?.matter?.body;
+    if (MatterBody?.setMass) MatterBody.setMass(body, preset.mass);
+    else body.mass = preset.mass;
+    body.ffMass = preset.mass;
+    return preset;
+  }
+
   /** Default filter for this object's category. */
   defaultFilter() {
+    const maskKey = this.kind === 'prop' ? 'HEAVY' : this.kind?.toUpperCase?.();
     return {
       category: this.category,
-      mask: COLLISION_MASKS[this.kind?.toUpperCase?.()] ?? 0xffff,
+      mask: COLLISION_MASKS[maskKey] ?? 0xffff,
       group: 0,
     };
   }

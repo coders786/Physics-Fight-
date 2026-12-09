@@ -57,7 +57,49 @@ export class PhysicsManager {
     if (this.world) {
       this.world.autoUpdate = false;
       this.world.enabled = true;
+      // Spec 2.2: stable stacks and bridges without a large CPU cost.
+      this.world.engine.constraintIterations = PHYSICS_CONFIG.CONSTRAINT_ITERATIONS;
+      this.world.engine.positionIterations = PHYSICS_CONFIG.POSITION_ITERATIONS;
+      this.world.engine.velocityIterations = PHYSICS_CONFIG.VELOCITY_ITERATIONS;
+      this.world.engine.enableSleeping = PHYSICS_CONFIG.SLEEPING_ENABLED;
     }
+
+    /** Bodies pending budget eviction, lowest priority first (spec 2.10). */
+    this._budgetExceeded = false;
+    /** Called by the owner when the dynamic budget is exceeded. */
+    this.onBudgetExceeded = null;
+  }
+
+  /**
+   * Enforce the dynamic-body budget (spec 2.2 / 2.10).
+   *
+   * Order of sacrifice is fixed: debris first, then the oldest loose body that
+   * is already outside the frame. A body a fighter is standing on is never
+   * removed — the callback the owner installs decides what is safe.
+   * @returns {number} number of bodies evicted
+   */
+  enforceBodyBudget() {
+    const budget = PHYSICS_CONFIG.DYNAMIC_BODY_BUDGET;
+    let evicted = 0;
+    let guard = 0;
+    while (this.getDynamicBodyCount() > budget && guard < 200) {
+      guard += 1;
+      const victim = this.onBudgetExceeded?.();
+      if (!victim) break;
+      this.removeBody(victim);
+      try {
+        this.world?.remove?.(victim);
+      } catch {
+        /* already gone */
+      }
+      evicted += 1;
+    }
+    return evicted;
+  }
+
+  /** True while the dynamic body count exceeds the budget. */
+  isOverBudget() {
+    return this.getDynamicBodyCount() > PHYSICS_CONFIG.DYNAMIC_BODY_BUDGET;
   }
 
   init() {
@@ -145,6 +187,8 @@ export class PhysicsManager {
     }
     for (const fn of this._onAfterStep) fn(this.tick);
     this._applyVelocityClamp();
+    this._cullOutOfBounds();
+    if (this.isOverBudget()) this.enforceBodyBudget();
     this.profile.totalTicks = this.tick;
     // Real cost of one fixed step, read by the dev overlay (spec 1.10).
     this.profile.lastStepMs = performance.now() - startedAt;
@@ -157,6 +201,20 @@ export class PhysicsManager {
       if (body && !body.isStatic) count += 1;
     }
     return count;
+  }
+
+  /**
+   * Every registered dynamic body, as an array.
+   *
+   * ContactManager iterates this each step, so it allocates once per call and
+   * nothing else; callers must not retain the array across steps.
+   */
+  dynamicBodies() {
+    const out = [];
+    for (const body of this._bodyRegistry.values()) {
+      if (body && !body.isStatic) out.push(body);
+    }
+    return out;
   }
 
   /** Static body count — dev overlay / leak reporting. */
@@ -172,6 +230,33 @@ export class PhysicsManager {
   getConstraintCount() {
     const constraints = this.world?.localWorld?.constraints ?? this.engine?.world?.constraints;
     return Array.isArray(constraints) ? constraints.length : 0;
+  }
+
+  /**
+   * Remove bodies that have left the playable volume (spec 2.2).
+   *
+   * The world has no bounds, so objects leave the frame freely. Anything below
+   * y=900 or outside x=-300..1580 is unreachable and would otherwise accumulate
+   * forever. Fighters are excluded — their elimination is CombatManager's job.
+   */
+  _cullOutOfBounds() {
+    for (const [id, body] of this._bodyRegistry) {
+      if (!body || body.isStatic) continue;
+      if (body.ffKind === 'fighter') continue;
+      const p = body.position;
+      if (
+        p.y > PHYSICS_CONFIG.REMOVE_BELOW_Y ||
+        p.x < PHYSICS_CONFIG.REMOVE_LEFT_X ||
+        p.x > PHYSICS_CONFIG.REMOVE_RIGHT_X
+      ) {
+        this._bodyRegistry.delete(id);
+        try {
+          this.world?.remove?.(body);
+        } catch {
+          /* already gone */
+        }
+      }
+    }
   }
 
   /** Prevent runaway velocities from tunnelling bodies out of the arena. */

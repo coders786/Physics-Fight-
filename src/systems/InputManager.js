@@ -175,9 +175,21 @@ export class InputManager {
    * consumes this to decide acceleration/jump/dash/fire.
    */
   getIntent(playerId) {
+    /**
+     * DEV-ONLY deterministic override (spec 1.10 / physics lab).
+     *
+     * The acceptance harness runs headless at ~6 rAF/s, where wall-clock key
+     * timing cannot produce a repeatable 60 Hz input. Tests set an intent and
+     * step the simulation directly; this returns it verbatim. Never populated
+     * outside `import.meta.env.DEV`.
+     */
+    const override = import.meta.env.DEV ? this._devIntents?.[playerId] : null;
+    if (override) return { ...override };
+
     if (!this.enabled) {
       return {
         moveX: 0,
+        moveY: 0,
         aimDown: false,
         jumpHeld: false,
         jumpPressed: false,
@@ -190,6 +202,7 @@ export class InputManager {
     if (!map) {
       return {
         moveX: 0,
+        moveY: 0,
         aimDown: false,
         jumpHeld: false,
         jumpPressed: false,
@@ -208,8 +221,12 @@ export class InputManager {
     const edge = (action) => !!map.get(action)?.pressed;
     const left = held('left');
     const right = held('right');
+    const up = held('jump');
+    const down = held('aimDown');
     return {
       moveX: (right ? 1 : 0) - (left ? 1 : 0),
+      // Vertical axis drives 8-way dash aiming (spec 2.7).
+      moveY: (down ? 1 : 0) - (up ? 1 : 0),
       aimDown: held('aimDown'),
       jumpHeld: held('jump'),
       jumpPressed: edge('jump'),
@@ -224,10 +241,24 @@ export class InputManager {
     return this.justPressed(1, action) || this.justPressed(2, action);
   }
 
+  /**
+   * DEV ONLY: force a player's intent until cleared.
+   * Used by the physics lab and the acceptance harness.
+   * @param {number} playerId
+   * @param {object|null} intent  null clears
+   */
+  setDevIntent(playerId, intent) {
+    if (!import.meta.env.DEV) return;
+    if (!this._devIntents) this._devIntents = {};
+    if (intent === null) delete this._devIntents[playerId];
+    else this._devIntents[playerId] = intent;
+  }
+
   reset() {
     this.clearAllDown();
     this._suspendDepth = 0;
     this.enabled = true;
+    this._devIntents = {};
   }
 
   destroy() {

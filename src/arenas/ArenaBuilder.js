@@ -1,8 +1,60 @@
 import Phaser from 'phaser';
 import { DEPTH, PALETTE, WORLD } from '../config/theme.js';
-import { COLLISION, COLLISION_MASKS } from '../config/physicsConfig.js';
+import { COLLISION, COLLISION_MASKS, OBJECT_MASSES, MATERIALS } from '../config/physicsConfig.js';
 import { gridToWorldCenter, gridRectToWorldCenter } from '../utils/MathUtils.js';
 import { DestructibleBlock } from '../entities/DestructibleBlock.js';
+
+/**
+ * Prop type -> geometry. Mass and material always come from OBJECT_MASSES so
+ * there is exactly one source of truth for how heavy a thing is (spec 2.9).
+ */
+const PROP_PRESETS = Object.freeze({
+  crate: {
+    shape: 'box',
+    w: 52,
+    h: 52,
+    chamfer: 4,
+    texture: 'prop_crate',
+    mass: OBJECT_MASSES.smallCrate.mass,
+    material: OBJECT_MASSES.smallCrate.material,
+    restitution: OBJECT_MASSES.smallCrate.restitution,
+  },
+  largeCrate: {
+    shape: 'box',
+    w: 58,
+    h: 58,
+    chamfer: 4,
+    texture: 'prop_crate',
+    textureScale: 0.9,
+    mass: OBJECT_MASSES.largeCrate.mass,
+    material: OBJECT_MASSES.largeCrate.material,
+    restitution: OBJECT_MASSES.largeCrate.restitution,
+  },
+  boulder: {
+    shape: 'polygon',
+    sides: 9,
+    radius: 30,
+    chamfer: 0,
+    texture: 'prop_boulder',
+    mass: OBJECT_MASSES.boulder.mass,
+    material: OBJECT_MASSES.boulder.material,
+    restitution: OBJECT_MASSES.boulder.restitution,
+    frictionAir: OBJECT_MASSES.boulder.frictionAir,
+    angularDamping: OBJECT_MASSES.boulder.angularDamping,
+  },
+  piano: {
+    shape: 'box',
+    w: 96,
+    h: 62,
+    chamfer: 3,
+    texture: 'prop_piano',
+    mass: OBJECT_MASSES.piano.mass,
+    material: OBJECT_MASSES.piano.material,
+    restitution: OBJECT_MASSES.piano.restitution,
+    frictionAir: OBJECT_MASSES.piano.frictionAir,
+    angularDamping: OBJECT_MASSES.piano.angularDamping,
+  },
+});
 
 /**
  * ARENA BUILDER — converts a 22-column arena definition into aligned Matter
@@ -130,6 +182,8 @@ export class ArenaBuilder {
         friction: material.friction,
         frictionStatic: material.frictionStatic,
         restitution: material.restitution,
+        // A `angle` in degrees lets a strip be a ramp (physics lab, 2.12).
+        angle: strip.angle ? (strip.angle * Math.PI) / 180 : 0,
         collisionFilter: {
           category: COLLISION.TERRAIN,
           mask: COLLISION_MASKS.TERRAIN,
@@ -138,11 +192,23 @@ export class ArenaBuilder {
       });
       body.ffKind = 'terrain';
       body.ffGround = true;
+      // Spec 2.4: the foot sensor reads this tag to pick controller multipliers.
+      body.ffMaterial = strip.material ?? 'wood';
       this.physics.addBody(body, { kind: 'terrain' });
       instance.terrainBodies.push(body);
       if (strip.kind !== 'wall') instance.groundBodies.push(body);
 
       if (strip.visible === false) continue;
+
+      // A rotated strip draws as one rotated slab; tiling a ramp leaves seams.
+      if (strip.angle) {
+        const img = this.scene.add.image(centre.x, centre.y, strip.texture ?? `block_${strip.material}`);
+        img.setDisplaySize(width, height);
+        img.setAngle(strip.angle);
+        img.setDepth(DEPTH.ARENA_STRUCT);
+        instance.sprites.push(img);
+        continue;
+      }
 
       // Tile the strip visually.
       const texture = strip.texture ?? `block_${strip.material ?? 'wood'}`;
@@ -204,33 +270,81 @@ export class ArenaBuilder {
   /*  Props (crates — Chunk 2 turns these into tumbler physics toys)    */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Props (spec 2.9).
+   *
+   * Every prop gets its mass from OBJECT_MASSES and its material from the same
+   * preset. Mass is set explicitly after the shape exists, so a 64 px boulder
+   * is still 45 and a 100 px piano is 90 regardless of collider area.
+   */
   _buildProps(instance, def) {
     for (const prop of def.props ?? []) {
-      if (prop.type !== 'crate') continue;
-      const centre = gridToWorldCenter(prop.col, prop.row);
-      const x = centre.x + WORLD.TILE_SIZE / 2;
-      const y = centre.y + WORLD.TILE_SIZE / 2;
-      const body = this.scene.matter.add.rectangle(x, y, 52, 52, {
-        label: 'prop_crate',
-        chamfer: { radius: 4 },
-        friction: 0.7,
-        frictionStatic: 0.9,
-        restitution: 0.1,
-        density: 0.0016,
-        collisionFilter: {
-          category: COLLISION.PROP,
-          mask: COLLISION_MASKS.PROP,
-          group: 0,
-        },
-      });
-      body.ffKind = 'prop';
-      this.physics.addBody(body, { kind: 'prop' });
-      const img = this.scene.add.image(x, y, 'prop_crate');
-      img.setDepth(DEPTH.DYNAMIC_OBJ);
-      instance.propBodies.push({ body, image: img });
-      instance.sprites.push(img);
+      const preset = PROP_PRESETS[prop.type];
+      if (!preset) continue;
+      this._buildProp(instance, prop, preset);
     }
   }
+
+  _buildProp(instance, prop, preset) {
+    const centre = gridToWorldCenter(prop.col, prop.row);
+    const x = centre.x + WORLD.TILE_SIZE / 2;
+    const y = centre.y + WORLD.TILE_SIZE / 2;
+    const material = this.physics.getMaterial(preset.material);
+    const common = {
+      label: `prop_${prop.type}`,
+      chamfer: { radius: preset.chamfer },
+      friction: material.friction,
+      frictionStatic: material.frictionStatic,
+      restitution: preset.restitution,
+      frictionAir: preset.frictionAir ?? 0.008,
+      collisionFilter: {
+        category: COLLISION.HEAVY,
+        mask: COLLISION_MASKS.HEAVY,
+        group: 0,
+      },
+    };
+
+    let body;
+    if (preset.shape === 'polygon') {
+      // A real polygon: nine flat faces, so the boulder rolls in steps.
+      const verts = [];
+      for (let i = 0; i < preset.sides; i++) {
+        const a = (i / preset.sides) * Math.PI * 2;
+        verts.push({ x: Math.cos(a) * preset.radius, y: Math.sin(a) * preset.radius });
+      }
+      body = this.scene.matter.add.fromVertices(x, y, [verts], common, true);
+    } else if (preset.shape === 'compound') {
+      // Piano: cabinet slab + three legs as one body, so it lands flat.
+      const parts = [
+        ...preset.parts.map((part) => ({
+          ...part,
+          x: x + part.x,
+          y: y + part.y,
+        })),
+      ];
+      body = this.scene.matter.add.fromVertices(x, y, parts, common, true);
+    } else {
+      body = this.scene.matter.add.rectangle(x, y, preset.w, preset.h, common);
+    }
+    if (!body) return;
+
+    body.ffKind = 'prop';
+    body.ffMaterial = preset.material;
+    body.ffPreset = prop.type;
+    body.ffAngularDamping = preset.angularDamping ?? null;
+    // Spec 2.9: mass from the table, never from area x density.
+    this.scene.matter.body.setMass(body, preset.mass);
+    this.physics.addBody(body, { kind: 'prop' });
+
+    const img = this.scene.add.image(x, y, preset.texture);
+    img.setDepth(DEPTH.DYNAMIC_OBJ);
+    if (preset.textureScale && preset.textureScale !== 1) img.setScale(preset.textureScale);
+    // Rotation is synced from the body every visual frame (ArenaManager.addProps).
+    instance.propBodies.push({ body, image: img });
+    instance.sprites.push(img);
+  }
+
+
 
   /* ------------------------------------------------------------------ */
   /*  Spawns                                                            */
