@@ -55,7 +55,13 @@ export class PickupManager {
   /*  Spawn rule                                                         */
   /* ------------------------------------------------------------------ */
 
-  /** Ground surface Y at a column, or null when it is a void. */
+  /**
+   * Ground surface Y at a column, or null when it is a void (spec 3.9).
+   *
+   * This must be the LOWEST reachable surface, not the highest one. Taking the
+   * highest hit a ceiling or an overhang instead of the floor, which dropped
+   * capsules in mid-air. Anything above the fighter's head is not ground.
+   */
   groundAt(x) {
     const bodies = this.$.physics?.world?.getAllBodies?.() ?? [];
     let best = null;
@@ -64,7 +70,9 @@ export class PickupManager {
       const b = body.bounds;
       if (!b) continue;
       if (x < b.min.x || x > b.max.x) continue;
-      if (best == null || b.min.y < best) best = b.min.y;
+      // Only surfaces inside the playfield count; ignore anything off-screen.
+      if (b.min.y < 0 || b.min.y > 720) continue;
+      if (best == null || b.min.y > best) best = b.min.y;
     }
     return best;
   }
