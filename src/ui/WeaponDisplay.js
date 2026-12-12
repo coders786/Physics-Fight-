@@ -23,24 +23,33 @@ export class WeaponDisplay {
     this.container = scene.add.container(x, y);
     this.container.setDepth(DEPTH.HUD + 2);
 
-    const w = 176;
+    const w = 300;
     const h = 32;
     this.W = w;
 
-    // Plate.
-    this.plate = scene.add.rectangle(mirror ? w / 2 : -w / 2, 0, w, h, PALETTE.INK, 0.55).setOrigin(0.5);
+    /**
+     * Layout is authored in the plate's own space: 0 is the INNER edge (the
+     * side nearest the HP plate) and `w` is the OUTER edge. P1's plate grows
+     * rightward from the screen edge, P2's grows leftward — which the `mirror`
+     * flags below invert individually.
+     *
+     * Both bugs this fixes were visible on screen: the un-mirrored plate was
+     * positioned at -w/2 and therefore ran off the left edge of the canvas,
+     * and the name was drawn on top of the weapon silhouette.
+     */
+    this.plate = scene.add.rectangle(w / 2, 0, w, h, PALETTE.INK, 0.55).setOrigin(0.5);
     this.plate.setStrokeStyle(1, PALETTE.SLATE_EDGE, 0.9);
     this.container.add(this.plate);
 
-    // Weapon silhouette.
-    this.icon = scene.add.image(mirror ? w - 22 : 22, 0, 'weapon_handgun');
+    // Weapon silhouette, 26 px from the inner edge.
+    this.icon = scene.add.image(mirror ? w - 26 : 26, 0, 'weapon_handgun');
     this.icon.setDisplaySize(44, 22);
     this.icon.setAlpha(0.92);
     this.container.add(this.icon);
 
-    // Name.
+    // Name, 58 px from the inner edge so it clears the silhouette entirely.
     this.name = scene.add
-      .text(mirror ? w - 44 : 44, -5, 'HANDGUN', {
+      .text(mirror ? w - 58 : 58, -6, 'HANDGUN', {
         fontFamily: FONTS.display,
         fontSize: '14px',
         fontStyle: '700',
@@ -51,10 +60,10 @@ export class WeaponDisplay {
     this.container.add(this.name);
 
     // Activity indicator track.
-    const barX = mirror ? w - 44 : 44;
+    const barX = mirror ? w - 58 : 58;
     this.barX = barX;
     this.barOriginX = mirror ? 1 : 0;
-    this.barWidth = 108;
+    this.barWidth = 172;
     this.barBg = scene.add
       .rectangle(barX, 8, this.barWidth, 4, 0x10181b, 0.9)
       .setOrigin(this.barOriginX, 0.5);
@@ -76,7 +85,7 @@ export class WeaponDisplay {
 
     // "RELOAD" flag drawn above the bar.
     this.flag = scene.add
-      .text(mirror ? w - 44 : 44, 16, '', {
+      .text(mirror ? w - 58 : 58, 16, '', {
         fontFamily: FONTS.mono,
         fontSize: '9px',
         color: '#E8B64A',
