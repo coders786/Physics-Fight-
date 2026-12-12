@@ -339,6 +339,9 @@ export class ArenaScene extends Phaser.Scene {
     this._physics.assertClean();
     // The dev overlay can request a specific arena (keys 1..0).
     const debugArenaId = this._round?._debugArenaId ?? null;
+    // ArenaManager calls back on EVERY load path, so the ground lists can
+    // never go stale no matter who triggers a build.
+    this._arena.onLoaded = () => this._publishGroundBodies();
     const instance = debugArenaId ? this._arena.load(debugArenaId) : this._arena.loadNext();
     const devWeapon = this._round?._debugWeaponId ?? null;
     if (devWeapon) this._weapons.forcedId = devWeapon;
@@ -371,8 +374,23 @@ export class ArenaScene extends Phaser.Scene {
     this._jetArrows.setFighters?.(this._fighters);
     this._weapons.setFighters?.(this._fighters);
     this._effects.openShutterInstant();
-    this.groundBodies = instance.groundBodies;
+    this._publishGroundBodies();
     this._destruction.registerBlocks(instance.blocks);
+  }
+
+  /**
+   * Refresh the ground-body aliases from the CURRENT arena instance.
+   *
+   * These must be re-published on every load. `ArenaManager.load()` swaps the
+   * instance without touching the scene, so a one-time assignment left the
+   * fighters reading an empty list — which reads as "never grounded": no
+   * jump, no ground deceleration, and recoil that slides across the arena.
+   */
+  _publishGroundBodies() {
+    const inst = this._arena?.current;
+    this.groundBodies = inst?.groundBodies ?? [];
+    this.standableBodies = inst?.standableBodies ?? [];
+    return this.groundBodies;
   }
 
   /* ------------------------------------------------------------------ */

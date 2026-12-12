@@ -411,7 +411,7 @@ export class WeaponManager {
       });
     }
 
-    if (result.recoil) fighter.applyRecoil?.(result.recoil);
+    if (result.recoil) fighter.applyRecoil?.(result.recoil, def.recoilCap ?? null);
     fighter.weapon?.fire?.({
       jitterDeg: result.jitterDeg ?? 0,
       flashScale: def.muzzleFlashScale ?? 1,

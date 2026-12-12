@@ -287,6 +287,12 @@ export const FIGHTER_PHYSICS = Object.freeze({
   JET_STEER_SCALE: 0.2,
   JET_STEER_ACCEL: 0.12,
   JET_MAX_SPEED: 24,
+  /**
+   * Absolute recoil ceiling in px/step. Weapons may ask for less; none may
+   * push a shooter faster than this, which is what keeps a 28-round magazine
+   * at roughly one tile of drift instead of a full-arena slide.
+   */
+  RECOIL_MAX_SPEED: 3.6,
   // ---- Body (2.5) ----
   WIDTH: 52,
   HEIGHT: 52,

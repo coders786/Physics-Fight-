@@ -58,6 +58,7 @@ export class ArenaManager {
     this.current = this.builder.build(def);
     this.loadedCount += 1;
     matchState.arenaHistory.push(def.id);
+    this.onLoaded?.(this.current, def);
     return this.current;
   }
 
@@ -69,6 +70,12 @@ export class ArenaManager {
     this.current = this.builder.build(def);
     this.loadedCount += 1;
     matchState.arenaHistory.push(def.id);
+    /**
+     * Every load path notifies the owner. The scene needs to re-publish the
+     * ground-body lists, and doing it only on round load left any other caller
+     * (QA hooks, dev arena jump) with a stale, empty list.
+     */
+    this.onLoaded?.(this.current, def);
     return this.current;
   }
 

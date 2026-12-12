@@ -688,7 +688,8 @@ export class Fighter {
 
   /** Static terrain occupying a small box, or null. */
   _solidAt(x, y, tolerance) {
-    const bodies = [...(this.$.world.groundBodies ?? []), ...(this.$.world.standableBodies ?? [])];
+    const world = this.$.world;
+    const bodies = [...(world.groundBodies ?? []), ...(world.standableBodies ?? [])];
     for (const other of bodies) {
       const bx = other.bounds;
       if (x < bx.min.x - tolerance || x > bx.max.x + tolerance) continue;
@@ -703,7 +704,7 @@ export class Fighter {
    * feet at the probe column, or null.
    */
   _surfaceTopNear(x, footY, tolerance) {
-    const bodies = this.$.world.groundBodies ?? [];
+    const bodies = this.$.groundBodies ?? [];
     let best = null;
     for (const other of bodies) {
       const bx = other.bounds;
@@ -788,8 +789,14 @@ export class Fighter {
       };
     }
 
+    /**
+     * `this.$` is the dependency bundle `{ physics, input, effects, audio,
+     * world }`, so the ground lists hang off `$.world`. They stay empty
+     * unless the scene publishes them — which is why every fighter used to be
+     * permanently AIRBORNE: no ground deceleration, no jump, and recoil that
+     * slid across the arena.
+     */
     const world = this.$.world;
-    // Terrain plus any dynamic body a fighter could stand on.
     const candidates = [
       ...(world.groundBodies ?? []),
       ...(world.standableBodies ?? []),
@@ -951,10 +958,25 @@ export class Fighter {
   }
 
   /** Applied by weapons: small opposite impulse to the shooter. */
-  applyRecoil(recoil = { x: 0, y: 0 }) {
+  /**
+   * Recoil kick. Spec 3.4 wants "a full magazine pushes the shooter back about
+   * one tile", which is a CAP, not a sum: 28 shots of 0.35 accumulated to
+   * three tiles and kept going. The cap is per-shot scale independent so
+   * weapons can tune their own limit.
+   */
+  applyRecoil(recoil = { x: 0, y: 0 }, cap = null) {
     if (!this.body || this.eliminated) return;
     const body = this.body;
-    this._setVelocity(body.velocity.x + recoil.x, body.velocity.y + recoil.y);
+    let vx = body.velocity.x + recoil.x;
+    let vy = body.velocity.y + recoil.y;
+    if (cap) {
+      const max = FIGHTER_PHYSICS.RECOIL_MAX_SPEED ?? cap;
+      const limit = Math.min(cap, max);
+      if (vx < -limit) vx = -limit;
+      if (vx > limit) vx = limit;
+      if (vy < -limit * 1.6) vy = -limit * 1.6;
+    }
+    this._setVelocity(vx, vy);
   }
 
   /** KO presentation: X-eyes, ragdoll tumble, directional impulse. */

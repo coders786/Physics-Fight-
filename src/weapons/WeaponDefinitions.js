@@ -73,6 +73,8 @@ export const WEAPONS = Object.freeze({
     spreadShots: 12,
     spreadRecoverMs: 400,
     recoil: 0.35,
+    /** Caps the accumulated kick at roughly one tile of drift on wood. */
+    recoilCap: 2.1,
     knockback: 1.2,
     structuralDamage: 2,
     launchElevationDeg: 0,
