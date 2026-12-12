@@ -25,7 +25,14 @@ function rngSigned(rng) {
   return rng() * 2 - 1;
 }
 
-/** Shared projectile descriptor builder. */
+/**
+ * Shared projectile descriptor builder.
+ *
+ * `bullet` is declared on the WEAPON (spec 3.4: "the dependable baseline ...
+ * light rounds pass over crates"), not inside `projectile`, so it must be
+ * read from the weapon too. Missing that made every bullet weapon — handgun,
+ * SMG, sniper — stop dead on the first crate it met.
+ */
 function projectileFor(weapon, overrides = {}) {
   const p = weapon.projectile ?? {};
   return {
@@ -35,7 +42,7 @@ function projectileFor(weapon, overrides = {}) {
     frictionAir: p.frictionAir ?? 0.005,
     lifeMs: p.lifeMs ?? 1500,
     texture: p.texture ?? 'proj_bullet',
-    bullet: !!p.bullet,
+    bullet: p.bullet ?? !!weapon.bullet,
     explodeOnImpact: !!p.explodeOnImpact,
     ...overrides,
   };
