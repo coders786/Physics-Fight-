@@ -118,6 +118,13 @@ export class ArenaScene extends Phaser.Scene {
       destruction: this._destruction,
     }).init();
     this._projectiles.setFighters(this._fighters);
+    /**
+     * The cage shell needs a scene-level callback: the cage is a scene object
+     * (walls + status), not something the projectile can build itself. The
+     * handler existed but was never attached, so a cage shell hit a fighter,
+     * dealt its 5 damage and vanished without ever deploying a cage.
+     */
+    this._projectiles.onCageShellImpact = (projectile, x, y) => this.onCageShellImpact(projectile, x, y);
 
     // ---- Chunk 3 systems ------------------------------------------------
     this._cages = new CageManager(this, {

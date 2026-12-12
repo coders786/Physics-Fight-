@@ -142,7 +142,18 @@ export class StatusManager {
     const rec = this.record(fighter);
     if (!rec) return;
     if (kind == null || kind === 'burn') rec.burnMs = 0;
-    if (kind == null || kind === 'caged') rec.cageMs = 0;
+    if (kind == null || kind === 'caged') {
+      /**
+       * Clearing a cage early (broken walls, death, round reset) must arm the
+       * anti-loop immunity exactly like natural expiry does, or a fighter can
+       * be re-caged the instant the walls come down.
+       */
+      if (rec.cageMs > 0) {
+        rec.cageImmunityMs = Math.max(rec.cageImmunityMs, STATUS_CONFIG.caged.immunityMs);
+        this.$.cages?.release?.(fighter?.playerId, 'cleared');
+      }
+      rec.cageMs = 0;
+    }
     if (kind == null || kind === 'shielded') {
       rec.shieldMs = 0;
       if (fighter) {

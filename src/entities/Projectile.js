@@ -416,6 +416,18 @@ export class Projectile {
     if (!this.active) return;
     const { x, y } = point;
 
+    /**
+     * Cage shell (spec 3.4). Hitting a FIGHTER must deploy the cage around
+     * them; without this branch the shell went through the ordinary
+     * projectile path, dealt its 5 damage and vanished — the cage never
+     * appeared at all.
+     */
+    if (this.cageShell) {
+      this.deps.projectiles.onCageShellImpact?.(this, x, y);
+      this.deactivate();
+      return;
+    }
+
     if (this.explosion) {
       this.explode(x, y);
       return;
