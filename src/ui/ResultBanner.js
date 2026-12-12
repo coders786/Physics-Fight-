@@ -51,10 +51,34 @@ export class ResultBanner {
         letterSpacing: 5,
       })
       .setOrigin(0.5);
-    strip.add([stripBg, stripRule, roundText, stripSubText]);
+    /**
+     * Weapon reveal (spec 3.8): both weapons are named in the intro so neither
+     * player can claim they did not know what they were holding. P1 is named on
+     * the left, P2 on the right, with the player accent as the rule colour.
+     */
+    const weaponL = scene.add
+      .text(-270, -50, '', {
+        fontFamily: FONTS.mono,
+        fontSize: '13px',
+        color: `#${PALETTE.P1.toString(16).padStart(6, '0')}`,
+        letterSpacing: 1.4,
+      })
+      .setOrigin(0, 0.5);
+    const weaponR = scene.add
+      .text(270, -50, '', {
+        fontFamily: FONTS.mono,
+        fontSize: '13px',
+        color: `#${PALETTE.P2.toString(16).padStart(6, '0')}`,
+        letterSpacing: 1.4,
+      })
+      .setOrigin(1, 0.5);
+    strip.add([stripBg, stripRule, roundText, stripSubText, weaponL, weaponR]);
     strip.setVisible(false);
     this.container.add(strip);
-    this._roundStrip = { strip, roundText, subText: stripSubText, stripBg, stripRule };
+    this._roundStrip = {
+      strip, roundText, subText: stripSubText, stripBg, stripRule,
+      weaponL, weaponR,
+    };
     void stripBg;
 
     // FIGHT flash.
@@ -128,6 +152,18 @@ export class ResultBanner {
   }
 
   /** Compact "ROUND X" strip (550ms) → "FIGHT" flash (300ms). */
+  /**
+   * Name both weapons in the intro strip. `pair` is `{ 1: 'snmg', 2: 'piano' }`.
+   * Called by RoundManager right before the banner appears.
+   */
+  setWeaponReveal(pair = null, defs = null) {
+    const strip = this._roundStrip;
+    if (!strip) return;
+    const label = (id) => (defs?.[id]?.name ?? id ?? '').toString().toUpperCase();
+    strip.weaponL?.setText(pair ? `P1  ${label(pair[1])}` : '');
+    strip.weaponR?.setText(pair ? `P2  ${label(pair[2])}` : '');
+  }
+
   showRoundIntro(roundNumber, { roundMs = 550, fightMs = 300 } = {}) {
     this._clearTimers();
     this.container.setVisible(true);

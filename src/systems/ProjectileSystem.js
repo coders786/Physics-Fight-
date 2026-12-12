@@ -17,6 +17,13 @@ import { Projectile } from '../entities/Projectile.js';
  * from Fighter ownership.
  */
 export class ProjectileSystem {
+  /**
+   * Cage shells are projectiles, but their impact outcome belongs to the scene
+   * (it needs the cage, the status immunity and the victim). Wired by
+   * ArenaScene.onCageShellImpact.
+   */
+  onCageShellImpact = null;
+
   constructor(scene, deps) {
     this.scene = scene;
     this.$ = deps; // { physics, combat, effects, audio }
@@ -218,15 +225,22 @@ export class ProjectileSystem {
     // Terrain pass: world bodies minus the projectile itself and its owner.
     const bodies = this.physics.world?.getAllBodies?.() ?? [];
     const isBullet = !!projectile.bullet;
-    const candidates = bodies.filter(
-      (b) =>
-        b &&
-        b !== projectile.body &&
-        b.ffKind !== 'projectile' &&
-        // Light rounds pass over crates/props; heavy rockets smash them.
-        !(isBullet && b.ffKind === 'prop') &&
-        !(projectile.ownerId && b.ffPlayer === projectile.ownerId),
-    );
+    /**
+     * Compound bodies surface as their PARTS in `getAllBodies()`. Resolve every
+     * candidate to its parent before reading tags, otherwise a crate's part
+     * looks like untagged terrain and light rounds stop dead on it. This is
+     * exactly what made the SMG and every bullet weapon silently miss.
+     */
+    const rootOf = (b) => b?.ffParent ?? (b?.parent && b.parent !== b ? b.parent : b);
+    const candidates = bodies.filter((b) => {
+      if (!b || b === projectile.body) return false;
+      const root = rootOf(b);
+      if (root?.ffKind === 'projectile') return false;
+      // Light rounds pass over crates/props; heavy rockets smash them.
+      if (isBullet && (b.ffKind === 'prop' || root?.ffKind === 'prop')) return false;
+      if (projectile.ownerId && (b.ffPlayer === projectile.ownerId || root?.ffPlayer === projectile.ownerId)) return false;
+      return true;
+    });
     if (!candidates.length) return null;
 
     const collisions = this.physics.query.ray(candidates, { x: x1, y: y1 }, { x: x2, y: y2 }, width);
@@ -240,7 +254,7 @@ export class ProjectileSystem {
       const d = Math.hypot((body.position.x ?? x2) - x1, (body.position.y ?? y2) - y1);
       if (d < bestDist) {
         bestDist = d;
-        best = body;
+        best = rootOf(body);
       }
     }
     if (!best) return null;
@@ -308,7 +322,12 @@ export class ProjectileSystem {
     }
     this._contacts.clear();
     this._pendingReleases.length = 0;
-    this.fighters = [];
+    /**
+     * `fighters` is NOT cleared here. Clearing projectiles is part of starting a
+     * round, and the fighter list survives that: wiping it left the projectile
+     * system unable to resolve any fighter hit for the whole round, which reads
+     * as "bullets pass through people". `destroy()` clears it for real.
+     */
   }
 
   getActiveCount() {

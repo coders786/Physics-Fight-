@@ -2,6 +2,7 @@ import { WORLD } from '../config/theme.js';
 import { MATCH_CONFIG } from '../config/matchConfig.js';
 import { clamp } from '../utils/MathUtils.js';
 import { FIGHTER_PHYSICS } from '../config/physicsConfig.js';
+import { DAMAGE_CONFIG } from '../config/combatConfig.js';
 
 /**
  * COMBAT MANAGER — the only code path allowed to mutate fighter HP.
@@ -15,14 +16,40 @@ import { FIGHTER_PHYSICS } from '../config/physicsConfig.js';
  *   - simultaneous DRAW resolution inside a 2-tick window
  *   - knockout attribution (so Results can show KO counts)
  *
- * Payload schema (mirrors the spec):
+ * DAMAGE PIPELINE (spec 3.6)
+ *
+ *   applyDamage({ target, amount, kind, owner, sourceId, hitId, point,
+ *                 direction, knockback })
+ *
+ * is the single entry point. Calls are QUEUED and flushed once per fixed step
+ * in submission order, which guarantees:
+ *
+ *   - one hitId applies exactly once, even if two systems report it
+ *   - sustained sources (burn, flame, beam ticks) carry their own hitId per
+ *     tick and never depend on frame timing
+ *   - a rocket that kills both fighters on the same step resolves as a DRAW,
+ *     because both eliminations land inside the same flush
+ *   - all HP changes for a step happen together, so the HUD never shows a
+ *     half-applied blast
+ *
+ * Modifier order (never negotiable):
+ *
+ *   self-damage scale -> Shield status multiplier -> clamp(0, 100)
+ *
+ * so a shielded fighter takes half from the shooter's own blast as well.
+ *
+ * Payload schema (the modern fields are listed first; legacy aliases are kept
+ * because ContactManager and Projectile already emit them):
  * {
- *   sourceId, attackerId, baseDamage, knockbackX, knockbackY,
- *   type, isSelfDamage, selfDamageMult, hitPoint, hitStopMs, shakeAmp,
+ *   target, amount|baseDamage, kind|type, owner|attackerId,
+ *   sourceId, hitId, point|hitPoint, direction|knockback,
+ *   isSelfDamage, selfDamageMult, knockbackX, knockbackY,
  *   dedupeClass: 'continuous' | 'bouncing' | 'single',
- *   once: boolean
+ *   once, silent, bypassShield, heal
  * }
  */
+const DEDUPE_FALLBACK_MS = 90;
+
 export class CombatManager {
   constructor(scene, deps) {
     this.scene = scene;
@@ -36,6 +63,14 @@ export class CombatManager {
     this._dedupe = new Map();
     /** @type {Array<object>} resolved events this tick, flushed to HUD/FX */
     this._pendingEvents = [];
+    /** @type {Array<object>} damage requests awaiting the next flush */
+    this._queue = [];
+    /** @type {Map<number, Array<object>>} playerId -> 4 s damage log */
+    this._damageLog = new Map();
+    this._inStep = false;
+    this._flushing = false;
+    /** StatusManager, injected by ArenaScene after construction. */
+    this.status = null;
     this.tick = 0;
     this.stats = this._freshStats();
     this._armed = true;
@@ -57,7 +92,12 @@ export class CombatManager {
     this._firstEliminationTick = -1;
     this._roundResult = null;
     this._damageEnabled = true;
-    // Post-step hook: elimination + draw checks always run on fixed ticks.
+    // Mark the step as in-flight so damage submitted inside it is deferred to
+    // the single post-step flush instead of applying mid-solver.
+    this._unsubStep = this.$.physics.onStep(() => {
+      this._inStep = true;
+    });
+    // Post-step hook: flush, elimination + draw checks always run on fixed ticks.
     this._unsub = this.$.physics.onAfterStep((tick) => this._onTick(tick));
     return this;
   }
@@ -80,6 +120,8 @@ export class CombatManager {
     this._armed = true;
     this._dedupe.clear();
     this._pendingEvents.length = 0;
+    this._queue.length = 0;
+    this._damageLog.clear();
     this._eliminationOrder = [];
     this._drawWindowTick = -1;
     this._firstEliminationTick = -1;
@@ -96,152 +138,267 @@ export class CombatManager {
   }
 
   /**
-   * Apply damage to a target fighter through the central pipeline.
-   * Returns the damage actually applied (0 when deduped, invulnerable or dead).
+   * THE damage entry point (spec 3.6). Enqueues a hit; the queue is flushed
+   * once per fixed step. Returns the damage that WOULD apply for immediate
+   * feedback callers (0 when the hit is deduped or invalid), but the HP write
+   * happens at flush time.
    */
   applyDamage(targetFighter, payload = {}) {
     if (!targetFighter || targetFighter.eliminated || !this._armed) return 0;
-    if (!this._damageEnabled) return 0;
+    if (!this._damageEnabled && !payload.force) return 0;
 
+    const request = this._normaliseRequest(targetFighter, payload);
+    if (!request) return 0;
+
+    // Dedupe happens at ENQUEUE time: a hitId can only enter the queue once.
+    if (!this._claimHit(request)) return 0;
+
+    this._queue.push(request);
+    // Flush after the current call stack unwinds only when no step is running;
+    // inside a step the onAfterStep hook owns the flush so all hits in a step
+    // land together.
+    if (!this._inStep) this.flushDamage();
+    return request.amount * request.modifier;
+  }
+
+  _normaliseRequest(targetFighter, payload) {
+    const p = payload ?? {};
+    const amount = Number(p.amount ?? p.baseDamage ?? 0) || 0;
+    const kind = p.kind ?? p.type ?? 'generic';
+    const owner = p.owner ?? p.attackerId ?? 0;
     const targetId = targetFighter.playerId;
-    const {
-      sourceId = 'unknown',
-      attackerId = 0,
-      baseDamage = 0,
-      knockbackX = 0,
-      knockbackY = 0,
-      type = 'generic',
-      isSelfDamage = false,
-      selfDamageMult = 1,
-      hitPoint = { x: targetFighter.x, y: targetFighter.y },
-      hitStopMs = 0,
-      shakeAmp = 0,
-      dedupeClass = 'single',
-      once = true,
-      shieldMult = 0.55,
-      knockbackShieldMult = 0.5,
-    } = payload;
 
-    // ---- Deduplication ------------------------------------------------
-    // Bullets and explosions use `once` (single-use per source). Continuous
-    // heavy-body contact and bouncing orbs use a tick-windowed cooldown.
-    const key = `${sourceId}:${targetId}`;
-    /**
-     * Heavy-object contacts (`impact`, `crush`) are rate-limited by
-     * ContactManager's own per-pair cooldown (350 ms) and crush timer, and each
-     * call represents a genuinely new hit. Routing them through the permanent
-     * `once` dedupe would allow exactly one boulder impact per source for the
-     * whole match.
-     */
-    const selfRateLimited = type === 'impact' || type === 'crush';
-    if (selfRateLimited) {
-      // No dedupe here: ContactManager owns the 350 ms pair cooldown and the
-      // crush step counter, and has already decided this is a real hit.
-    } else if (once || dedupeClass === 'single') {
+    // ---- Dedupe key ---------------------------------------------------
+    const sourceId = p.sourceId ?? `${kind}:${owner || 'world'}`;
+    const hitId = p.hitId ?? null;
+    // The identity of a hit is its explicit hitId, or the pair of source and
+    // target for single-use sources.
+    const key = hitId != null ? `hit:${hitId}` : `${sourceId}:${targetId}`;
+
+    // ---- Modifier chain (order is fixed by spec 3.6) -------------------
+    let modifier = 1;
+    const isSelfDamage = !!p.isSelfDamage || (owner === targetId && kind !== 'heal');
+    if (isSelfDamage && !p.bypassSelfScale) modifier *= p.selfDamageMult ?? 0.6;
+    const shielded = !!targetFighter.hasShield && p.bypassShield !== true;
+    if (shielded && !isSelfDamage) modifier *= this.status?.damageMultiplier(targetFighter) ?? 0.5;
+
+    // ---- Knockback -----------------------------------------------------
+    let knockX = Number(p.knockbackX ?? 0) || 0;
+    let knockY = Number(p.knockbackY ?? 0) || 0;
+    if (p.direction && typeof p.direction === 'object') {
+      knockX = (Number(p.direction.x) || 0) * (Number(p.knockback ?? Math.abs(p.direction.x)) || 0);
+      knockY = (Number(p.direction.y) || 0) * (Number(p.knockback ?? Math.abs(p.direction.y)) || 0);
+    } else if (typeof p.knockback === 'number' && !knockX && !knockY) {
+      knockX = p.knockback;
+    }
+    if (shielded && !isSelfDamage) knockX *= this.status?.knockbackMultiplier(targetFighter) ?? 0.5;
+    if (shielded && !isSelfDamage) knockY *= this.status?.knockbackMultiplier(targetFighter) ?? 0.5;
+
+    return {
+      target: targetFighter,
+      targetId,
+      amount,
+      kind,
+      owner,
+      sourceId,
+      key,
+      hitId,
+      once: p.once ?? (p.dedupeClass !== 'continuous' && p.dedupeClass !== 'bouncing'),
+      dedupeClass: p.dedupeClass ?? 'single',
+      selfRateLimited: kind === 'impact' || kind === 'crush',
+      isSelfDamage,
+      modifier,
+      knockX,
+      knockY,
+      hitPoint: p.point ?? p.hitPoint ?? { x: targetFighter.x, y: targetFighter.y },
+      hitStopMs: p.hitStopMs ?? 0,
+      shakeAmp: p.shakeAmp ?? 0,
+      silent: !!p.silent,
+      noKnockback: !!p.noKnockback || kind === 'burn',
+      heal: kind === 'heal' || amount < 0,
+    };
+  }
+
+  /** Register a hit key so it can never enter the queue twice. */
+  _claimHit(request) {
+    const { key, selfRateLimited, once, dedupeClass, targetId } = request;
+    // Impact/crush are rate-limited by ContactManager's own per-pair cooldown.
+    if (selfRateLimited) return true;
+    if (once) {
       if (this._dedupe.has(`once:${key}`)) {
         this.stats.deduped += 1;
-        return 0;
+        return false;
       }
       this._dedupe.set(`once:${key}`, Infinity);
-    } else {
-      const windowTicks = Math.max(
-        1,
-        Math.round((MATCH_CONFIG.DEDUPE_MS[dedupeClass] ?? 0) / (1000 / 60)),
-      );
-      const expiry = this._dedupe.get(key) ?? -1;
-      if (this.tick < expiry) {
-        this.stats.deduped += 1;
-        return 0;
+      return true;
+    }
+    const windowTicks = Math.max(
+      1,
+      Math.round((MATCH_CONFIG.DEDUPE_MS[dedupeClass] ?? DEDUPE_FALLBACK_MS) / (1000 / 60)),
+    );
+    if (this.tick < windowTicks && this._dedupe.get(key) === Infinity) {
+      // A continuous source that reused a single-use key: still one hit.
+      this.stats.deduped += 1;
+      return false;
+    }
+    const expiry = this._dedupe.get(key) ?? -1;
+    if (this.tick < expiry) {
+      this.stats.deduped += 1;
+      return false;
+    }
+    this._dedupe.set(key, this.tick + windowTicks);
+    void targetId;
+    return true;
+  }
+
+  /**
+   * Apply everything queued, in order. Called once per fixed step by the
+   * onAfterStep hook, and synchronously when combat is driven outside a step
+   * (tests, dev tools).
+   */
+  flushDamage() {
+    if (this._flushing) return 0;
+    if (!this._queue.length) return 0;
+    this._flushing = true;
+    let applied = 0;
+    const batch = this._queue;
+    this._queue = [];
+    for (const request of batch) {
+      applied += this._resolveDamage(request);
+    }
+    this._flushing = false;
+    // Eliminations resolve AFTER the whole batch, so a blast that kills both
+    // fighters produces one draw window rather than two sequential KOs.
+    for (const request of batch) {
+      const target = request.target;
+      if (target && target.hp <= 0 && !target.eliminated) {
+        this.eliminate(target, {
+          cause: 'hp',
+          attackerId: request.owner,
+          hitPoint: request.hitPoint,
+          knockbackX: request.knockX,
+          knockbackY: request.knockY,
+        });
       }
-      this._dedupe.set(key, this.tick + windowTicks);
+    }
+    return applied;
+  }
+
+  /** One resolved hit. This is the ONLY place fighter.hp is written. */
+  _resolveDamage(req) {
+    const target = req.target;
+    if (!target || target.eliminated) return 0;
+
+    const raw = req.amount * req.modifier;
+    const before = target.hp;
+    if (req.heal) {
+      target.hp = clamp(target.hp + Math.abs(raw), 0, target.maxHp);
+      const healed = target.hp - before;
+      if (healed !== 0) {
+        this._log(target, { sourceId: req.sourceId, kind: req.kind, amount: -healed, owner: 0, tick: this.tick });
+        this._pendingEvents.push({ kind: 'heal', targetId: req.targetId, amount: healed, hp: target.hp });
+      }
+      return 0;
     }
 
-    // ---- Damage math ---------------------------------------------------
-    let damage = Math.max(0, Number(baseDamage) || 0);
-    let appliedKnockX = Number(knockbackX) || 0;
-    let appliedKnockY = Number(knockbackY) || 0;
+    target.hp = clamp(target.hp - raw, 0, target.maxHp);
+    const actual = before - target.hp;
 
-    if (isSelfDamage) {
-      damage *= selfDamageMult;
-    } else if (targetFighter.hasShield) {
-      this.stats.damagePrevented += damage * (1 - shieldMult);
-      damage *= shieldMult;
-      appliedKnockX *= knockbackShieldMult;
-      appliedKnockY *= knockbackShieldMult;
+    const attacker = req.owner ? this.fighters.find((f) => f.playerId === req.owner) : null;
+    if (attacker && !req.isSelfDamage && actual > 0 && attacker !== target) {
+      this.stats.damageDealt[req.owner] = (this.stats.damageDealt[req.owner] || 0) + actual;
+      this.stats.hitsLanded[req.owner] = (this.stats.hitsLanded[req.owner] || 0) + 1;
+    } else if (req.isSelfDamage && actual > 0) {
+      this.stats.selfDamage[req.targetId] = (this.stats.selfDamage[req.targetId] || 0) + actual;
     }
-
-    if (damage <= 0 && appliedKnockX === 0 && appliedKnockY === 0) return 0;
-
-    const before = targetFighter.hp;
-    targetFighter.hp = clamp(targetFighter.hp - damage, 0, targetFighter.maxHp);
-    const actual = before - targetFighter.hp;
-
-    // ---- Attribution + presentation ------------------------------------
-    const attacker = attackerId ? this.fighters.find((f) => f.playerId === attackerId) : null;
-    if (attacker && !isSelfDamage && actual > 0 && attacker !== targetFighter) {
-      this.stats.damageDealt[attackerId] = (this.stats.damageDealt[attackerId] || 0) + actual;
-      this.stats.hitsLanded[attackerId] = (this.stats.hitsLanded[attackerId] || 0) + 1;
-    } else if (isSelfDamage && actual > 0) {
-      this.stats.selfDamage[targetId] = (this.stats.selfDamage[targetId] || 0) + actual;
-    }
-
-    // ---- Launch composition (spec 2.8) --------------------------------
-    // Only real hits from another fighter are composed; explosions and self
-    // damage carry their own explicit impulse.
-    let launch = null;
-    const hasDirectionalHit = !isSelfDamage && (appliedKnockX !== 0 || appliedKnockY !== 0);
-    if (hasDirectionalHit) {
-      const victimVel = targetFighter.body?.velocity ?? { x: 0, y: 0 };
-      const diInput = targetFighter.$.input?.getIntent?.(targetId)?.moveX ?? 0;
-      launch = this.composeKnockback({
-        base: Math.hypot(appliedKnockX, appliedKnockY),
-        dirX: Math.sign(appliedKnockX) || 1,
-        dirY: Math.sign(appliedKnockY),
-        hp: before,
-        maxHp: targetFighter.maxHp,
-        victimVel,
-        di: { x: diInput, y: targetFighter.$.input?.getIntent?.(targetId)?.moveY ?? 0 },
-      });
-      targetFighter._knockDirX = Math.sign(appliedKnockX) || 1;
-    }
-
-    targetFighter.applyHitReaction?.({
-      damage: actual,
-      knockbackX: appliedKnockX,
-      knockbackY: appliedKnockY,
-      hitPoint,
-      type,
-      attackerId,
-      isSelfDamage,
-      launch,
+    this._log(target, {
+      sourceId: req.sourceId,
+      kind: req.kind,
+      amount: actual,
+      owner: req.isSelfDamage ? req.targetId : req.owner,
+      self: req.isSelfDamage,
+      tick: this.tick,
     });
 
-    if (actual > 0 || Math.abs(appliedKnockX) + Math.abs(appliedKnockY) > 0.5) {
-      this.effects?.hitSpark?.(hitPoint.x, hitPoint.y, { type, damage: actual, attackerId });
-      this.effects?.hitStop?.(hitStopMs);
-      if (shakeAmp > 0) this.effects?.shake(shakeAmp);
-      this.audio?.play?.(type === 'explosion' ? 'hit_heavy' : 'hit');
-      this._pendingEvents.push({
-        kind: 'damage',
-        targetId,
-        attackerId,
-        damage: actual,
-        hp: targetFighter.hp,
-        hitPoint,
-        type,
+    // ---- Launch composition (spec 2.8) --------------------------------
+    let launch = null;
+    const hasDirectionalHit = !req.isSelfDamage && !req.noKnockback
+      && (req.knockX !== 0 || req.knockY !== 0);
+    if (hasDirectionalHit) {
+      const victimVel = target.body?.velocity ?? { x: 0, y: 0 };
+      const intent = target.$.input?.getIntent?.(req.targetId) ?? {};
+      launch = this.composeKnockback({
+        base: Math.hypot(req.knockX, req.knockY),
+        dirX: Math.sign(req.knockX) || 1,
+        dirY: Math.sign(req.knockY),
+        hp: before,
+        maxHp: target.maxHp,
+        victimVel,
+        di: { x: intent.moveX ?? 0, y: intent.moveY ?? 0 },
       });
+      target._knockDirX = Math.sign(req.knockX) || 1;
+    } else if (!req.isSelfDamage && (req.knockX !== 0 || req.knockY !== 0)) {
+      // Burn ticks and crush nudges: small direct impulse, no tumble.
+      target.applyRecoil?.({ x: req.knockX, y: req.knockY });
     }
 
-    if (targetFighter.hp <= 0) {
-      this.eliminate(targetFighter, {
-        cause: 'hp',
-        attackerId,
-        hitPoint,
-        knockbackX: appliedKnockX,
-        knockbackY: appliedKnockY,
+    target.applyHitReaction?.({
+      damage: actual,
+      knockbackX: req.knockX,
+      knockbackY: req.knockY,
+      hitPoint: req.hitPoint,
+      type: req.kind,
+      attackerId: req.owner,
+      isSelfDamage: req.isSelfDamage,
+      launch,
+      silent: req.silent,
+    });
+
+    if (!req.silent && (actual > 0 || Math.abs(req.knockX) + Math.abs(req.knockY) > 0.5)) {
+      this.effects?.hitSpark?.(req.hitPoint.x, req.hitPoint.y, { type: req.kind, damage: actual, attackerId: req.owner });
+      this.effects?.hitStop?.(req.hitStopMs);
+      if (req.shakeAmp > 0) this.effects?.shake(req.shakeAmp);
+      this.audio?.play?.(req.kind === 'explosion' ? 'hit_heavy' : 'hit');
+      this._pendingEvents.push({
+        kind: 'damage',
+        targetId: req.targetId,
+        attackerId: req.owner,
+        damage: actual,
+        hp: target.hp,
+        hitPoint: req.hitPoint,
+        type: req.kind,
       });
     }
     return actual;
+  }
+
+  /** Per-fighter 4 s damage log, newest last. Used by Results + dev overlay. */
+  _log(target, entry) {
+    const id = target.playerId;
+    let log = this._damageLog.get(id);
+    if (!log) {
+      log = [];
+      this._damageLog.set(id, log);
+    }
+    log.push(entry);
+    const cutoff = this.tick - Math.round(DAMAGE_CONFIG.LOG_WINDOW_MS / (1000 / 60));
+    while (log.length && log[0].tick < cutoff) log.shift();
+  }
+
+  /** Read the live log (spec 3.6: 4 s window, per fighter). */
+  damageLog(playerId) {
+    const log = this._damageLog.get(playerId) ?? [];
+    const cutoff = this.tick - Math.round(DAMAGE_CONFIG.LOG_WINDOW_MS / (1000 / 60));
+    return log.filter((e) => e.tick >= cutoff);
+  }
+
+  /** Total damage per source for the last 4 s, for the dev overlay. */
+  damageSummary(playerId) {
+    const out = new Map();
+    for (const entry of this.damageLog(playerId)) {
+      out.set(entry.sourceId, (out.get(entry.sourceId) ?? 0) + entry.amount);
+    }
+    return out;
   }
 
   /**
@@ -382,6 +539,10 @@ export class CombatManager {
     this.tick = tick;
     this.stats.ticks += 1;
 
+    // Everything submitted during the step lands here, in order, together.
+    this._inStep = false;
+    this.flushDamage();
+
     if (!this._armed) return;
 
     // Continuous void-fall check for both fighters.
@@ -450,6 +611,8 @@ export class CombatManager {
     this._armed = false;
     this._dedupe.clear();
     this._pendingEvents.length = 0;
+    this._queue.length = 0;
+    this._damageLog.clear();
     this._eliminationOrder.length = 0;
     this._drawWindowTick = -1;
     this._firstEliminationTick = -1;
@@ -461,6 +624,8 @@ export class CombatManager {
   destroy() {
     this._unsub?.();
     this._unsub = null;
+    this._unsubStep?.();
+    this._unsubStep = null;
     this.reset();
     this.fighters = null;
     this.effects = null;

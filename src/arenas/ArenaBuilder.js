@@ -8,7 +8,12 @@ import { DestructibleBlock } from '../entities/DestructibleBlock.js';
  * Prop type -> geometry. Mass and material always come from OBJECT_MASSES so
  * there is exactly one source of truth for how heavy a thing is (spec 2.9).
  */
-const PROP_PRESETS = Object.freeze({
+/**
+ * Shared prop presets. The piano and boulder weapons launch these SAME bodies,
+ * so a launched piano has exactly the mass and collider of an arena piano
+ * (spec 3.4, spec 2.9).
+ */
+export const PROP_PRESETS = Object.freeze({
   crate: {
     shape: 'box',
     w: 52,
@@ -329,10 +334,29 @@ export class ArenaBuilder {
     }
     if (!body) return;
 
-    body.ffKind = 'prop';
-    body.ffMaterial = preset.material;
-    body.ffPreset = prop.type;
-    body.ffAngularDamping = preset.angularDamping ?? null;
+    /**
+     * Tag the body AND every part. Compound props (pianos, boulders) are
+     * returned by `getAllBodies()` as their PARTS, not as the parent, so a tag
+     * applied only to the parent is invisible to raycasts and contact filters.
+     * That bug let bullets collide with a crate's collider while believing the
+     * crate was terrain.
+     */
+    const tagProp = (b) => {
+      if (!b) return;
+      b.ffKind = 'prop';
+      b.ffMaterial = preset.material;
+      b.ffPreset = prop.type;
+      b.ffAngularDamping = preset.angularDamping ?? null;
+      b.ffPresetRef = preset;
+      for (const part of b.parts ?? []) {
+        if (part === b) continue;
+        part.ffKind = 'prop';
+        part.ffMaterial = preset.material;
+        part.ffPreset = prop.type;
+        part.ffParent = b;
+      }
+    };
+    tagProp(body);
     // Spec 2.9: mass from the table, never from area x density.
     this.scene.matter.body.setMass(body, preset.mass);
     this.physics.addBody(body, { kind: 'prop' });

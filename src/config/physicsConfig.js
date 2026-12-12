@@ -279,6 +279,14 @@ export const DEFAULT_MATERIAL = 'wood';
  * `steps * (1000/60)` only when displaying to a human.
  */
 export const FIGHTER_PHYSICS = Object.freeze({
+  /**
+   * Jet Arrow flight (spec 3.5): gravity is suspended for the 21-step flight
+   * and steering is cut to a 20% allowance, so the shot reads as a committed
+   * charge rather than free flight.
+   */
+  JET_STEER_SCALE: 0.2,
+  JET_STEER_ACCEL: 0.12,
+  JET_MAX_SPEED: 24,
   // ---- Body (2.5) ----
   WIDTH: 52,
   HEIGHT: 52,

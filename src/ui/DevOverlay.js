@@ -95,6 +95,16 @@ export class DevOverlay {
   _handleDebugKey(event) {
     const scene = this.scene;
 
+    // Shift+1..9,0 → force the NEXT ROUND to a specific weapon (spec 3.13).
+    // Plain digits stay bound to arena jumps so the two never collide.
+    if (event.shiftKey && /^Digit[0-9]$/.test(event.code)) {
+      const digit = Number(event.code.slice(5));
+      const index = digit === 0 ? 10 : digit;
+      event.preventDefault?.();
+      this.forceWeapon(index);
+      return;
+    }
+
     // 1..9,0 → arena jump.
     if (/^Digit[0-9]$/.test(event.code)) {
       const digit = Number(event.code.slice(5));
@@ -143,6 +153,23 @@ export class DevOverlay {
     const def = (arena.definitions?.() ?? []).find((a) => a.id === 'LAB-01');
     if (!def) return;
     this.$?.round?.debugLoadArena?.(def.id);
+  }
+
+  /**
+   * Force the next round to a weapon by 1-based table index (Shift+digit).
+   * Forcing a weapon restarts the round so the effect is immediate.
+   */
+  forceWeapon(index) {
+    const weapons = this.$?.weapons;
+    if (!weapons) return null;
+    const ids = weapons.allIds ?? null;
+    const list = ids ?? ['handgun', 'smg', 'sniper', 'laser', 'staff', 'flamethrower', 'rocket', 'piano', 'boulder', 'plasma', 'cage', 'jetArrow'];
+    const id = list[(index - 1) % list.length];
+    weapons.forcedId = id;
+    this.lastForcedWeapon = id;
+    this.flash?.(`WEAPON ${id.toUpperCase()}`);
+    this.$?.round?.debugRestart?.();
+    return id;
   }
 
   /** Load a specific arena by 1-based index. */

@@ -2,6 +2,7 @@ import { DEPTH, FONTS, PALETTE, PLAYER_ACCENTS, WORLD, SCENE_KEYS } from '../con
 import { matchState } from '../config/matchConfig.js';
 import { clamp } from '../utils/MathUtils.js';
 import { WeaponDisplay } from './WeaponDisplay.js';
+import { StatusBar } from './StatusBar.js';
 import { Scoreboard } from './Scoreboard.js';
 
 /**
@@ -123,6 +124,12 @@ export class HUD {
       accent: accent.color,
     });
     this.displays[playerId] = display;
+    // Status tags + dash meter sit directly under the weapon plate (spec 3.10).
+    this.statusBars = this.statusBars ?? {};
+    this.statusBars[playerId] = new StatusBar(scene, isP1 ? x : x + w, y + h + 44, {
+      mirror: !isP1,
+      accent: isP1 ? PALETTE.P1 : PALETTE.P2,
+    });
     this.container.add(display.container);
   }
 
@@ -265,6 +272,14 @@ export class HUD {
     this.displays[2]?.setWeapon(def);
   }
 
+  /** Give each player's plate its own weapon (spec 3.8 allows different draws). */
+  setWeaponPair(pair, defs = null) {
+    for (const id of [1, 2]) {
+      const def = defs?.[pair?.[id]] ?? null;
+      if (def) this.displays[id]?.setWeapon(def);
+    }
+  }
+
   /** Called every rendered frame from ArenaScene. */
   update(dt, fighters) {
     for (const fighter of fighters) {
@@ -296,6 +311,7 @@ export class HUD {
       // Weapon HUD readout.
       const wState = fighter.weaponState;
       this.displays[playerId]?.update(wState, dt);
+      this.statusBars?.[playerId]?.update(fighter, this.$.status ?? null);
 
       if (this._plateFlash[playerId] > 0) this._plateFlash[playerId] -= dt;
     }
@@ -314,6 +330,8 @@ export class HUD {
     this._pauseOverlay = null;
     for (const d of Object.values(this.displays)) d?.destroy();
     this.displays = {};
+    for (const b of Object.values(this.statusBars ?? {})) b?.destroy();
+    this.statusBars = {};
     this.scene = null;
   }
 }

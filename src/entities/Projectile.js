@@ -40,6 +40,24 @@ export class Projectile {
     this.prevY = 0;
     this.hitSomething = false;
     this._released = true;
+
+    /* ---- Chunk 3: bounce / pierce / cage -------------------------------- */
+    /** Plasma: how many bounces are left and how damage decays. */
+    this.maxBounces = 0;
+    this.bounces = 0;
+    this.bounceDamageMult = 1;
+    this.bounceDeviationDeg = 0;
+    this.hitsOwnerAfterBounce = false;
+    this.bounceSeed = 0;
+    /** Sniper: pass through N wood/ice tiles at reduced damage. */
+    this.pierceTerrain = 0;
+    this.piercedTerrain = 0;
+    this.pierceDamageMult = 0.5;
+    /** Cage shell: turn into a cage on any impact. */
+    this.cageShell = false;
+    /** Small radial query exposed to blast consumers (Chunk 4 hook). */
+    this.accel = 0;
+    this.maxSpeed = 0;
   }
 
   /** One-time construction: sprite, trail stub, deferred body (body recreated per spawn). */
@@ -81,6 +99,19 @@ export class Projectile {
     this.hitSomething = false;
     this.explodeOnImpact = !!projectile.explodeOnImpact;
     this.tracer = spawn.tracer ?? null;
+
+    this.maxBounces = spawn.maxBounces ?? 0;
+    this.bounces = 0;
+    this.bounceDamageMult = spawn.bounceDamageMult ?? 1;
+    this.bounceDeviationDeg = spawn.bounceDeviationDeg ?? 0;
+    this.hitsOwnerAfterBounce = !!spawn.hitsOwnerAfterBounce;
+    this.bounceSeed = spawn.seed ?? 0;
+    this.pierceTerrain = spawn.pierceTerrain ?? 0;
+    this.piercedTerrain = 0;
+    this.pierceDamageMult = spawn.pierceDamageMult ?? 0.5;
+    this.cageShell = !!spawn.cageShell;
+    this.accel = spawn.accel ?? 0;
+    this.maxSpeed = spawn.maxSpeed ?? 0;
 
     const vx = Math.cos(angle) * speed;
     const vy = Math.sin(angle) * speed;
@@ -150,6 +181,20 @@ export class Projectile {
     if (!this.active || !this.body) return;
     this.ageMs += tickTimeMs;
 
+    // ---- Rocket acceleration and speed clamp ---------------------------
+    if (this.accel > 0) {
+      const v = this.body.velocity;
+      const speed = Math.hypot(v.x, v.y) || 0.0001;
+      const cap = this.maxSpeed > 0 ? this.maxSpeed : speed;
+      if (speed < cap) {
+        const next = Math.min(cap, speed + this.accel);
+        this.scene.matter.body.setVelocity(this.body, {
+          x: (v.x / speed) * next,
+          y: (v.y / speed) * next,
+        });
+      }
+    }
+
     const x = this.body.position.x;
     const y = this.body.position.y;
 
@@ -210,7 +255,15 @@ export class Projectile {
     if (!this.active) return;
     const { x, y } = point;
 
+    // ---- Cage shell: any impact becomes a physical cage (spec 3.4) ------
+    if (this.cageShell) {
+      this.deps.projectiles.onCageShellImpact?.(this, x, y);
+      this.deactivate();
+      return;
+    }
+
     // Crates and destructible blocks take real damage from any round.
+    const material = body?.ffMaterial ?? null;
     if (body && (body.ffKind === 'block' || body.ffKind === 'prop')) {
       const target = this.deps.projectiles.destruction?.getBlockByBody?.(body);
       if (target) {
@@ -218,8 +271,39 @@ export class Projectile {
           target,
           this.bullet ? Math.max(12, this.damage * 2.4) : Math.max(40, this.damage * 5),
           { x, y },
+          this.weaponId,
         );
       }
+    }
+
+    // ---- Sniper pierce: one wood/ice tile at half damage, stone stops ----
+    if (this.pierceTerrain > 0) {
+      const isStone = material === 'stone' || material === 'steel' || material === 'snow';
+      if (!isStone && this.piercedTerrain < this.pierceTerrain) {
+        this.piercedTerrain += 1;
+        this.damage *= this.pierceDamageMult;
+        this.bounces = 0;
+        this.deps.effects?.impactBurst?.(x, y, { heavy: false, color: 0xfff0c0 });
+        // Keep flying through: no deactivate.
+        return;
+      }
+      // Stone (or the pierce budget) stops the round.
+      if (isStone) {
+        this.deps.effects?.impactBurst?.(x, y, { heavy: false, color: 0x9aa4a8 });
+        this.deactivate();
+        return;
+      }
+    }
+
+    // ---- Plasma bounce -------------------------------------------------
+    if (this.maxBounces > 0) {
+      if (this.bounces >= this.maxBounces) {
+        this.deactivate();
+        return;
+      }
+      this.bounces += 1;
+      this._bounceOff(body, x, y);
+      return;
     }
 
     if (this.explosion) {
@@ -228,6 +312,70 @@ export class Projectile {
     }
     this.deps.effects?.impactBurst?.(x, y, { heavy: false, color: 0xbfd4d6, small: true });
     this.deactivate();
+  }
+
+  /**
+   * Reflect the projectile off a surface with a seeded 0..6 degree deviation,
+   * decay its damage, and let it start hitting its owner (spec 3.4, plasma).
+   */
+  _bounceOff(body, x, y) {
+    this.damage *= this.bounceDamageMult;
+    this.maxBounces = Math.max(0, this.maxBounces - 1);
+    this.hitSomething = false;
+
+    // Use the contact normal when Matter gives us one; otherwise invert the
+    // dominant velocity axis against the body's bounds.
+    let nx = 0;
+    let ny = 0;
+    const pos = body?.position;
+    if (pos) {
+      const b = body.bounds;
+      const cx = (b.min.x + b.max.x) / 2;
+      const cy = (b.min.y + b.max.y) / 2;
+      const dx = x - cx;
+      const dy = y - cy;
+      const w = (b.max.x - b.min.x) / 2 || 1;
+      const h = (b.max.y - b.min.y) / 2 || 1;
+      if (Math.abs(dx / w) > Math.abs(dy / h)) nx = Math.sign(dx) || 1;
+      else ny = Math.sign(dy) || -1;
+    } else {
+      ny = -1;
+    }
+
+    const v = this.body.velocity;
+    let vx = v.x;
+    let vy = v.y;
+    if (nx !== 0) vx = Math.abs(vx) * nx;
+    if (ny !== 0) vy = Math.abs(vy) * ny;
+    if (nx === 0 && ny === 0) vy = -Math.abs(vy);
+
+    // Seeded deviation: deterministic per spawn, random-looking per bounce.
+    const seedState = (this.bounceSeed + this.bounces * 7919) % 2147483647;
+    const r = (seedState / 2147483647) * 2 - 1;
+    const dev = (r * this.bounceDeviationDeg * Math.PI) / 180;
+    const speed = Math.hypot(vx, vy);
+    const ang = Math.atan2(vy, vx) + dev;
+    this.scene.matter.body.setVelocity(this.body, {
+      x: Math.cos(ang) * speed,
+      y: Math.sin(ang) * speed,
+    });
+    // Nudge clear of the surface so the next sweep starts outside it.
+    this.scene.matter.body.setPosition(this.body, {
+      x: x + (nx || 0) * (this.radius + 3),
+      y: y + (ny || 0) * (this.radius + 3),
+    });
+    this.prevX = this.body.position.x;
+    this.prevY = this.body.position.y;
+    this.sprite?.setPosition(this.prevX, this.prevY);
+    if (this.hitsOwnerAfterBounce) {
+      this.body.ffIgnore = 0;
+      this.ownerId = this.ownerId; // owner stays attributed to the shot
+      this._hitsOwner = true;
+    }
+    this.deps.effects?.ring?.(x, y, {
+      startScale: 0.2, endScale: 0.9, life: 180, alpha: 0.7, tint: 0xb6f23c,
+    });
+    this.deps.audio?.play?.('plasma_bounce');
   }
 
   /** Called by ProjectileSystem when Matter reports this body in a contact. */
@@ -274,18 +422,27 @@ export class Projectile {
     }
 
     if (target) {
+      const kb = typeof this.knockback === 'number' ? this.knockback : (this.knockback?.x ?? 1);
+      const dirFacing = (this.body?.velocity?.x ?? 1) >= 0 ? 1 : -1;
       this.deps.combat.applyDamage(target, {
         sourceId: `${this.weaponId}:${this.body?.id ?? 'x'}`,
+        hitId: `${this.weaponId}:${this.body?.id ?? 'x'}:${target.playerId}`,
         attackerId: this.ownerId,
         baseDamage: this.damage,
-        knockbackX: this.knockback.x * (Math.cos(this.sprite.rotation) >= 0 ? 1 : -1),
-        knockbackY: this.knockback.y,
+        knockbackX: kb * (dirFacing >= 0 ? 1 : -1),
+        knockbackY: -Math.abs(kb) * 0.2,
         type: this.bullet ? 'bullet' : 'projectile',
         hitPoint: { x, y },
         hitStopMs: this.hitStopMs,
         shakeAmp: this.shakeAmp,
         dedupeClass: 'single',
         once: true,
+        owner: this.ownerId,
+        point: { x, y },
+        direction: { x: dirFacing >= 0 ? 1 : -1, y: -0.2 },
+        knockback: Math.abs(kb),
+        isSelfDamage: !!this._hitsOwner,
+        selfDamageMult: 1,
       });
       this.deps.effects?.impactBurst?.(x, y, { heavy: false, color: 0xffd9a0 });
     } else {

@@ -140,11 +140,21 @@ export class ContactManager {
       }
 
       // ---- PUSH ---------------------------------------------------------
-      this._applyPush(fighter, heavy);
+      // The flight owns its own velocity: pushing must not steal it.
+      if (!fighter.jetActive) this._applyPush(fighter, heavy);
 
-      // ---- IMPACT -------------------------------------------------------
+      /**
+       * ---- IMPACT -------------------------------------------------------
+       *
+       * A Jet Arrow rider is travelling at 21 px/step by design, so every prop
+       * it passes is a "fast impact". The rider's own weapon already owns that
+       * collision (it rams for 24 and bounces off terrain), so contact damage
+       * is suppressed for the duration of the flight. Without this the launch
+       * was cancelled on step one by the crate the fighter was standing next
+       * to, which read as the jet arrow simply not working.
+       */
       const relSpeed = this._closingSpeed(fighter, heavy);
-      if (relSpeed > FIGHTER_PHYSICS.IMPACT_MIN_SPEED) {
+      if (!fighter.jetActive && relSpeed > FIGHTER_PHYSICS.IMPACT_MIN_SPEED) {
         this._applyImpact(fighter, heavy, relSpeed);
       }
 

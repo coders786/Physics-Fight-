@@ -7,7 +7,8 @@ import {
   PHYSICS_CONFIG,
 } from '../config/physicsConfig.js';
 import { clamp } from '../utils/MathUtils.js';
-import { resolveAimAngle } from '../utils/Angles.js';
+import { resolveAimAngle, applyAimAssist } from '../utils/Angles.js';
+import { AIM_CONFIG } from '../config/combatConfig.js';
 import { Weapon } from './Weapon.js';
 import { queryGround } from '../utils/GroundQuery.js';
 
@@ -45,6 +46,10 @@ export class Fighter {
 
     this.facing = 1;
     this.aimAngle = 0;
+    /** Aim angle after the soft assist; weapons fire along this one. */
+    this.aimAssistAngle = 0;
+    /** Set by StatusManager while Overdrive is active (spec 3.7). */
+    this.overdriveActive = false;
     this.aimUp = false;
     this.crouching = false;
 
@@ -331,6 +336,18 @@ export class Fighter {
       this._startDash(intent, tick);
     } else if (this.dashActive) {
       this._updateDash(v, P, intent);
+    } else if (this.jetActive) {
+      /**
+       * Jet Arrow flight (spec 3.5). The rider is a projectile, not a runner:
+       * gravity is suspended and normal movement is REPLACED — not merely
+       * scaled. Letting `_applyHorizontal` run here decelerated the 21 px/step
+       * launch to a crawl in three steps, because it treats the rider as
+       * standing still on the ground it just left.
+       *
+       * The system owns the launch velocity; this only applies the 20%
+       * steering allowance so the rider can nudge the line.
+       */
+      this._updateJetFlight(intent, v, P);
     } else {
       this._applyHorizontal(intent, v, P);
     }
@@ -375,17 +392,41 @@ export class Fighter {
       this._setVelocity(v.x + this.slopeAccel, v.y);
     }
 
-    // ---- Crouch / aim ------------------------------------------------
+    // ---- Crouch / aim (spec 3.3) -------------------------------------
+    // Keyboard aiming only: down while grounded is 40 degrees into the floor,
+    // down while airborne is straight down unless the player is steering.
     this.crouching = intent.aimDown && this.grounded;
-    this.aimUp = intent.jumpHeld && !this.crouching && !this.grounded;
+    this.aimUp = false;
     this.aimAngle = resolveAimAngle({
       facing: this.facing,
-      aimUp: this.aimUp,
-      aimDown: this.crouching,
-      airborne: !this.grounded && intent.jumpHeld,
+      aimDown: !!intent.aimDown,
+      crouching: this.crouching,
+      airborne: !this.grounded,
+      moveX: intent.moveX ?? 0,
     });
-    // Chunk 3 hook: a unit vector, not an angle, for projectile spawning.
     this.aimDirection = { x: Math.cos(this.aimAngle), y: Math.sin(this.aimAngle) };
+
+    // ---- Soft aim assist (spec 3.3) ----------------------------------
+    // Straight-line weapons only, vertical correction only, at most 10 deg.
+    this.aimAssistAngle = this.aimAngle;
+    const weaponBehavior = this.weaponState?.def?.behavior;
+    if (
+      weaponBehavior
+      && AIM_CONFIG.AIM_ASSIST_BEHAVIORS.includes(weaponBehavior)
+      && this.aimDownEnabled !== false
+    ) {
+      const foe = this.$.world?._fighters?.find((f) => f !== this && !f.eliminated) ?? null;
+      if (foe) {
+        const mx = this.x + Math.cos(this.aimAngle) * AIM_CONFIG.MUZZLE_DISTANCE_PX;
+        const my = this.y + Math.sin(this.aimAngle) * AIM_CONFIG.MUZZLE_DISTANCE_PX;
+        this.aimAssistAngle = applyAimAssist({
+          angle: this.aimAngle,
+          muzzle: { x: mx, y: my },
+          target: { x: foe.x, y: foe.y },
+          facing: this.facing,
+        });
+      }
+    }
 
     // ---- Facing ------------------------------------------------------
     if (intent.moveX !== 0 && !this.dashActive) this.facing = intent.moveX;
@@ -405,6 +446,28 @@ export class Fighter {
     }
 
     this._syncVisuals(dt);
+  }
+
+  /**
+   * Jet Arrow steering (spec 3.5). Gravity is suspended and the rider keeps
+   * flying along the launch line; steering is limited to a 20% allowance so the
+   * shot is committed but not rigid.
+   */
+  _updateJetFlight(intent, v, P) {
+    const steer = P.JET_STEER_SCALE ?? 0.2;
+    const nudge = P.JET_STEER_ACCEL ?? 0.12;
+    let vx = v.x;
+    let vy = v.y;
+    if (intent.moveX) vx += intent.moveX * nudge * steer * 5;
+    if (intent.moveY) vy += (intent.moveY < 0 ? -1 : 1) * nudge * steer * 5;
+    // Keep the flight direction dominant: cap the perpendicular drift.
+    const speed = Math.hypot(vx, vy);
+    const maxSpeed = P.JET_MAX_SPEED ?? 24;
+    if (speed > maxSpeed) {
+      vx = (vx / speed) * maxSpeed;
+      vy = (vy / speed) * maxSpeed;
+    }
+    this._setVelocity(vx, vy);
   }
 
   /**
@@ -562,7 +625,10 @@ export class Fighter {
     this.dashActive = false;
     this._dashExitPending = false;
     // 1.6s (96 steps) from the end of the dash.
-    this.dashCooldownSteps = P.DASH_COOLDOWN_STEPS;
+    // Overdrive shortens the dash cooldown to 0.55 s (spec 3.7).
+    this.dashCooldownSteps = this.overdriveActive
+      ? Math.min(P.DASH_COOLDOWN_STEPS, 33)
+      : P.DASH_COOLDOWN_STEPS;
     void intent;
   }
 
@@ -660,8 +726,8 @@ export class Fighter {
   _applyGravityModifiers(v, intent, P) {
     const body = this.body;
 
-    // Dash suspends gravity entirely.
-    if (this.dashActive) return;
+    // Dash and a Jet Arrow flight both suspend gravity entirely (spec 2.7, 3.5).
+    if (this.dashActive || this.jetActive) return;
 
     const gravity = P.SLOPE_GRAVITY; // 0.55 px/step^2
 
@@ -1056,6 +1122,7 @@ export class Fighter {
     this.hurtFlashMs = 0;
     this.shieldTimerMs = 0;
     this.hasShield = false;
+    this.overdriveActive = false;
     this.invulnMs = 0;
     this._clearTint();
   }

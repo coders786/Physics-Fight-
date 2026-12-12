@@ -127,6 +127,7 @@ export class RoundManager {
         this.$.hud?.setRound(this.roundNumber, this.$.arena.currentDef);
         this.$.hud?.setArena(this.$.arena.currentDef);
         this.$.hud?.setWeapon(this.$.weapons.roundWeapon);
+        this.$.hud?.setWeaponPair?.(this.$.weapons.roundPairIds);
         this._enter(ROUND_STATE.SHUTTER_OPEN);
         break;
       }
@@ -138,6 +139,14 @@ export class RoundManager {
       }
       case ROUND_STATE.ROUND_INTRO: {
         this._lockFighters();
+        this.$.banner?.setWeaponReveal?.(
+          this.$.weapons.roundPairIds,
+          Object.fromEntries(
+            Object.entries(this.$.weapons.states ?? {}).length
+              ? Object.values(this.$.weapons.states).map((s) => [s.def.id, s.def])
+              : [],
+          ),
+        );
         this.$.banner?.showRoundIntro?.(this.roundNumber, {
           roundMs: MATCH_CONFIG.ROUND_INTRO_ROUND_TEXT_MS,
           fightMs: MATCH_CONFIG.ROUND_INTRO_FIGHT_MS,

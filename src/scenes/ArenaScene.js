@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { SCENE_KEYS, PALETTE, WORLD, DEPTH } from '../config/gameConfig.js';
 import { matchState } from '../config/matchConfig.js';
+import { eventBus } from '../utils/EventBus.js';
 import { PhysicsManager } from '../systems/PhysicsManager.js';
 import { InputManager } from '../systems/InputManager.js';
 import { EffectsManager } from '../systems/EffectsManager.js';
@@ -12,6 +13,11 @@ import { ProjectileSystem } from '../systems/ProjectileSystem.js';
 import { DestructionManager } from '../systems/DestructionManager.js';
 import { ArenaManager } from '../systems/ArenaManager.js';
 import { PickupManager } from '../systems/PickupManager.js';
+import { StatusManager } from '../systems/StatusManager.js';
+import { CageManager } from '../systems/CageManager.js';
+import { BeamSystem } from '../systems/BeamSystem.js';
+import { HeavyBodySystem } from '../systems/HeavyBodySystem.js';
+import { JetArrowSystem } from '../systems/JetArrowSystem.js';
 import { RoundManager, ROUND_STATE } from '../systems/RoundManager.js';
 import { Fighter } from '../entities/Fighter.js';
 import { HUD } from '../ui/HUD.js';
@@ -93,6 +99,9 @@ export class ArenaScene extends Phaser.Scene {
       audio: this._audio,
       round: null, // wired below
     }).init();
+    // Fighters need `world._fighters` for aim assist and `world.weapons` for
+    // movement scaling while charging.
+    for (const fighter of this._fighters) fighter.$.world = this;
 
     this._contact = new ContactManager(this, {
       physics: this._physics,
@@ -110,21 +119,79 @@ export class ArenaScene extends Phaser.Scene {
     }).init();
     this._projectiles.setFighters(this._fighters);
 
-    this._weapons = new WeaponManager(this, {
-      projectiles: this._projectiles,
+    // ---- Chunk 3 systems ------------------------------------------------
+    this._cages = new CageManager(this, {
+      physics: this._physics,
       effects: this._effects,
       audio: this._audio,
       combat: this._combat,
     }).init();
 
+    this._status = new StatusManager(this, {
+      combat: this._combat,
+      effects: this._effects,
+      audio: this._audio,
+      fighters: this._fighters,
+      cages: this._cages,
+    }).init();
+    this._combat.status = this._status;
+
+    this._beams = new BeamSystem(this, {
+      physics: this._physics,
+      combat: this._combat,
+      effects: this._effects,
+      audio: this._audio,
+      destruction: this._destruction,
+      status: this._status,
+      cages: this._cages,
+      fighters: this._fighters,
+    }).init();
+
+    this._heavy = new HeavyBodySystem(this, {
+      physics: this._physics,
+      effects: this._effects,
+      audio: this._audio,
+      destruction: this._destruction,
+      combat: this._combat,
+    }).init();
+
+    this._jetArrows = new JetArrowSystem(this, {
+      physics: this._physics,
+      combat: this._combat,
+      effects: this._effects,
+      audio: this._audio,
+      cages: this._cages,
+      fighters: this._fighters,
+    }).init();
+
+    this._weapons = new WeaponManager(this, {
+      jetArrows: this._jetArrows,
+      projectiles: this._projectiles,
+      beams: this._beams,
+      effects: this._effects,
+      audio: this._audio,
+      combat: this._combat,
+      status: this._status,
+      cages: this._cages,
+      arena: this._arena,
+      world: this,
+      physics: this._physics,
+      fighters: this._fighters,
+    }).init();
+    this._beams.$.weapons = this._weapons;
+    this._weapons.onFired((evt) => eventBus.emit('weapon:fired', evt));
+
     this._pickups = new PickupManager(this, {
       physics: this._physics,
       effects: this._effects,
       audio: this._audio,
+      status: this._status,
+      combat: this._combat,
+      fighters: this._fighters,
     }).init();
 
     // ---- UI ----
-    this._hud = new HUD(this, { audio: this._audio, input: this._input }).init();
+    this._hud = new HUD(this, { audio: this._audio, input: this._input, status: this._status }).init();
     this._banner = new ResultBanner(this, { audio: this._audio }).init();
 
     // ---- Round FSM ----
@@ -141,6 +208,9 @@ export class ArenaScene extends Phaser.Scene {
       input: this._input,
       physics: this._physics,
       pickups: this._pickups,
+      status: this._status,
+      cages: this._cages,
+      heavy: this._heavy,
     }).init();
     this._combat.round = this._round;
 
@@ -178,6 +248,16 @@ export class ArenaScene extends Phaser.Scene {
           });
         }
       }
+      // Chunk 3 sustained systems tick on the same fixed step as the fighters.
+      this._status.update(1000 / 60);
+      this._cages.update(1000 / 60);
+      this._heavy.update(1000 / 60);
+      this._beams.update(1000 / 60);
+      this._jetArrows.update(1000 / 60);
+      this._pickups.update(1000 / 60, {
+        combatActive: this._round?.state === ROUND_STATE.COMBAT,
+        fighters: this._fighters,
+      });
     });
 
     /**
@@ -249,7 +329,7 @@ export class ArenaScene extends Phaser.Scene {
 
   /** Called by RoundManager at LOADING: build arena, spawn fighters, equip. */
   _loadArenaRound() {
-    // Tear down previous round first.
+    // Tear down previous round first. `clear()` keeps the fighter list.
     this._projectiles.clear();
     for (const fighter of this._fighters) fighter.despawn();
 
@@ -260,7 +340,10 @@ export class ArenaScene extends Phaser.Scene {
     // The dev overlay can request a specific arena (keys 1..0).
     const debugArenaId = this._round?._debugArenaId ?? null;
     const instance = debugArenaId ? this._arena.load(debugArenaId) : this._arena.loadNext();
-    const weaponDef = this._weapons.nextRoundWeapon();
+    const devWeapon = this._round?._debugWeaponId ?? null;
+    if (devWeapon) this._weapons.forcedId = devWeapon;
+    const pair = this._weapons.nextRoundPair();
+    const weaponDef = this._weapons.roundWeapon;
 
     instance.spawnPoints = instance.spawnPoints ?? {};
     for (const fighter of this._fighters) {
@@ -272,13 +355,80 @@ export class ArenaScene extends Phaser.Scene {
         facing: fighter.playerId === 1 ? 1 : -1,
         weaponDef,
       });
-      this._weapons.equip(fighter, weaponDef.id);
+      this._weapons.equip(fighter, pair[fighter.playerId] ?? weaponDef.id);
       fighter.resetForRound();
     }
-    this._effects.openShutterInstant();
+    // Round-scoped systems start clean, and every system that resolves a
+    // fighter gets the CURRENT fighter list — the array identity survives a
+    // round, but the bodies inside it do not.
+    this._status.setFighters(this._fighters);
+    this._status.reset();
+    this._cages.reset();
+    this._heavy.reset();
+    this._beams.reset();
+    this._beams.$.fighters = this._fighters;
     this._projectiles.setFighters(this._fighters);
+    this._jetArrows.setFighters?.(this._fighters);
+    this._weapons.setFighters?.(this._fighters);
+    this._effects.openShutterInstant();
     this.groundBodies = instance.groundBodies;
     this._destruction.registerBlocks(instance.blocks);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Chunk 3: weapon bodies and effects                                */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Called by WeaponManager for `heavyBody` weapons. The firearm does not
+   * damage anything: it launches a real mass-90 piano or mass-45 boulder, and
+   * ContactManager's impact formula does the rest (spec 3.4).
+   */
+  spawnHeavyBody({ preset, angle, speed, spin, maxOnField, ownerId }) {
+    const fighter = this._fighters.find((f) => f.playerId === ownerId) ?? null;
+    const x = (fighter?.weapon?.muzzleX ?? fighter?.x ?? 640) + Math.cos(angle) * 40;
+    const y = (fighter?.weapon?.muzzleY ?? fighter?.y ?? 400) + Math.sin(angle) * 40;
+    const record = this._heavy.spawn({ preset, x, y, angle, speed, spin, ownerId, maxOnField });
+    // ContactManager discovers HEAVY bodies from the world each step, so a
+    // launched piano is a threat the moment its body exists.
+    return record;
+  }
+
+  /**
+   * A cage shell landed. Build the physical cage around the hit point unless
+   * the victim is still under the 2 s re-cage immunity (spec 3.7).
+   */
+  onCageShellImpact(projectile, x, y) {
+    const victims = (this._fighters ?? []).filter(
+      (f) => !f.eliminated && Math.hypot(f.x - x, f.y - y) < 52,
+    );
+    const victim = victims[0] ?? null;
+    if (!victim) {
+      this._effects?.impactBurst?.(x, y, { heavy: false, color: 0xa9764a });
+      return;
+    }
+    this._combat.applyDamage(victim, {
+      sourceId: `cage:${projectile.body?.id ?? 'x'}`,
+      attackerId: projectile.ownerId,
+      baseDamage: projectile.damage,
+      knockbackX: 0,
+      knockbackY: 0,
+      type: 'cage',
+      hitPoint: { x, y },
+      dedupeClass: 'single',
+      once: true,
+    });
+    const applied = this._status.apply(victim, 'caged');
+    if (applied) {
+      this._cages.build(victim);
+    } else {
+      this._effects?.debrisPuff?.(x, y, 'debris_wood', 3);
+    }
+  }
+
+  /** BeamSystem / WeaponManager reach the fighter list through the scene. */
+  get fighters() {
+    return this._fighters;
   }
 
   _installGlobalKeys() {
@@ -304,7 +454,7 @@ export class ArenaScene extends Phaser.Scene {
     this._input.poll();
     this._effects.update(dt);
     this._physics.update(time, dt);
-    this._pickups.update(dt);
+    this._heavy?.sync?.();
 
     // Combat presentation events → HUD/banner hooks.
     const events = this._combat.drainEvents();
@@ -361,6 +511,11 @@ export class ArenaScene extends Phaser.Scene {
     if (window.__PHYSICS_FIGHT__ === this) window.__PHYSICS_FIGHT__ = null;
 
     this._round?.destroy();
+    this._jetArrows?.destroy();
+    this._beams?.destroy();
+    this._heavy?.destroy();
+    this._cages?.destroy();
+    this._status?.destroy();
     this._projectiles?.destroy();
     this._weapons?.destroy();
     this._contact?.destroy();

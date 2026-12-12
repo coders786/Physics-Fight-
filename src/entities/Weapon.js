@@ -94,10 +94,23 @@ export class Weapon {
     this.sprite.setDepth(fighter.y > this.sprite.y ? 61 : 59);
     this.sprite.setVisible(true);
 
-    // Muzzle position for projectile spawns.
-    const muzzleDist = this.sprite.displayWidth * 0.78;
+    /**
+     * Muzzle anchor for EVERY spawn (bullets, blasts, beams, heavy bodies).
+     *
+     * Two corrections matter, and both were found by beams firing into the
+     * floor while the sprite looked correct:
+     *
+     *  1. The hand sits slightly below the fighter centre so the sprite reads as
+     *     a held weapon; the muzzle must still be lifted by that same amount or
+     *     a grounded fighter's muzzle ends up a few pixels INSIDE the floor.
+     *  2. Horizontal shots use a fixed barrel length instead of the sprite
+     *     width. A long rifle sprite would otherwise spawn its muzzle past the
+     *     target's own hitbox on a close shot.
+     */
+    const muzzleDist = Math.max(22, Math.min(34, this.sprite.displayWidth * 0.62));
+    const lift = Math.max(0, py - fighter.y); // the hand drop, undone at the tip
     this.muzzleX = px + cos * muzzleDist;
-    this.muzzleY = py + sin * muzzleDist;
+    this.muzzleY = py + sin * muzzleDist - lift;
 
     if (this.flashTimer > 0) {
       this.flashTimer -= dt;

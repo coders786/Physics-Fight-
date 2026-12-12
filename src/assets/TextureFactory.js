@@ -1079,6 +1079,141 @@ export class TextureFactory {
   /*  PROJECTILES                                                     */
   /* ================================================================ */
 
+  /* ------------------------------------------------------------------ */
+  /*  Chunk 3: silhouettes for the nine new weapons                      */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Each silhouette is built from a small primitive table so nine weapons do
+   * not need nine hand-written painters. The shape reads at 46x22 in the HUD,
+   * which is the only place it is used.
+   */
+  bakeWeaponSilhouette(key, parts, accent = 'rgba(232,241,241,0.92)') {
+    return this.bake(key, 48, 24, (ctx) => {
+      ctx.fillStyle = accent;
+      for (const part of parts) {
+        if (part.t === 'r') {
+          ctx.fillRect(part.x, part.y, part.w, part.h);
+        } else if (part.t === 'c') {
+          ctx.beginPath();
+          ctx.ellipse(part.x, part.y, part.rx, part.ry, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (part.t === 'l') {
+          ctx.beginPath();
+          ctx.moveTo(part.p[0], part.p[1]);
+          for (let i = 2; i < part.p.length; i += 2) ctx.lineTo(part.p[i], part.p[i + 1]);
+          ctx.closePath();
+          ctx.fill();
+        } else if (part.t === 's') {
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = part.w ?? 2;
+          ctx.beginPath();
+          ctx.moveTo(part.p[0], part.p[1]);
+          for (let i = 2; i < part.p.length; i += 2) ctx.lineTo(part.p[i], part.p[i + 1]);
+          ctx.stroke();
+        }
+      }
+    });
+  }
+
+  bakeChunk3Weapons() {
+    // SNIPER: long barrel, thin stock, scope block.
+    this.bakeWeaponSilhouette('weapon_sniper', [
+      { t: 'r', x: 4, y: 11, w: 40, h: 3 },
+      { t: 'r', x: 6, y: 13, w: 12, h: 6 },
+      { t: 'l', p: [2, 22, 10, 13, 12, 13, 6, 22] },
+      { t: 'r', x: 20, y: 6, w: 12, h: 3 },
+      { t: 'r', x: 23, y: 9, w: 6, h: 2 },
+    ]);
+    // LASER: finned emitter with a glowing aperture.
+    this.bakeWeaponSilhouette('weapon_laser', [
+      { t: 'r', x: 8, y: 9, w: 30, h: 7 },
+      { t: 'r', x: 12, y: 5, w: 4, h: 15 },
+      { t: 'r', x: 20, y: 5, w: 4, h: 15 },
+      { t: 'r', x: 36, y: 10, w: 8, h: 5 },
+      { t: 'c', x: 44, y: 12.5, rx: 3, ry: 3.4 },
+      { t: 'l', p: [2, 20, 10, 12, 14, 12, 8, 20] },
+    ]);
+    // STAFF: a long rod with a crystal at the tip.
+    this.bakeWeaponSilhouette('weapon_staff', [
+      { t: 'r', x: 4, y: 11, w: 34, h: 2 },
+      { t: 'l', p: [38, 5, 44, 12, 38, 19, 34, 12] },
+      { t: 'r', x: 6, y: 13, w: 3, h: 5 },
+    ]);
+    // FLAMETHROWER: tank, hose, wide nozzle.
+    this.bakeWeaponSilhouette('weapon_flame', [
+      { t: 'c', x: 12, y: 12, rx: 7, ry: 8 },
+      { t: 'r', x: 18, y: 11, w: 20, h: 3 },
+      { t: 'l', p: [36, 8, 46, 12, 36, 16] },
+      { t: 's', p: [14, 5, 20, 3, 26, 6], w: 2 },
+    ]);
+    // PLASMA: three orbiting orbs on a ring launcher.
+    this.bakeWeaponSilhouette('weapon_plasma', [
+      { t: 'c', x: 22, y: 12, rx: 9, ry: 9 },
+      { t: 'c', x: 22, y: 12, rx: 4, ry: 4 },
+      { t: 'c', x: 40, y: 12, rx: 3.2, ry: 3.2 },
+      { t: 'c', x: 8, y: 6, rx: 2.4, ry: 2.4 },
+    ]);
+    // CAGE: a barrel that fires a lattice.
+    this.bakeWeaponSilhouette('weapon_cage', [
+      { t: 'r', x: 6, y: 10, w: 24, h: 6 },
+      { t: 'r', x: 30, y: 8, w: 6, h: 10 },
+      { t: 'r', x: 36, y: 6, w: 2, h: 14 },
+      { t: 'r', x: 40, y: 6, w: 2, h: 14 },
+      { t: 'r', x: 8, y: 16, w: 10, h: 6 },
+    ]);
+    // JET ARROW: a dart with fins and a burner.
+    this.bakeWeaponSilhouette('weapon_jet', [
+      { t: 'l', p: [4, 8, 34, 12, 4, 16, 10, 12] },
+      { t: 'l', p: [34, 12, 26, 7, 26, 17] },
+      { t: 'r', x: 4, y: 10, w: 6, h: 4 },
+      { t: 'c', x: 2, y: 12, rx: 2.4, ry: 2.8 },
+    ]);
+    // PIANO and BOULDER launchers: a cradle holding the payload.
+    this.bakeWeaponSilhouette('weapon_piano', [
+      { t: 'r', x: 6, y: 12, w: 30, h: 3 },
+      { t: 'r', x: 10, y: 4, w: 20, h: 8 },
+      { t: 'r', x: 12, y: 16, w: 3, h: 6 },
+      { t: 'r', x: 30, y: 16, w: 3, h: 6 },
+      { t: 'r', x: 34, y: 9, w: 8, h: 3 },
+    ]);
+    this.bakeWeaponSilhouette('weapon_boulder', [
+      { t: 'r', x: 4, y: 13, w: 28, h: 3 },
+      { t: 'c', x: 22, y: 9, rx: 9, ry: 8 },
+      { t: 'r', x: 6, y: 16, w: 3, h: 6 },
+      { t: 'r', x: 26, y: 16, w: 3, h: 6 },
+      { t: 'r', x: 32, y: 11, w: 9, h: 3 },
+    ]);
+    return this;
+  }
+
+  bakeProjectiles() {
+    // Plasma orb: bright core, soft rim.
+    this.bake('proj_plasma', 26, 26, (ctx) => {
+      const g = ctx.createRadialGradient(13, 13, 1, 13, 13, 12);
+      g.addColorStop(0, 'rgba(240,255,200,1)');
+      g.addColorStop(0.45, 'rgba(182,242,60,0.95)');
+      g.addColorStop(1, 'rgba(120,200,40,0.05)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(13, 13, 12, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    // Cage shell: a wooden lattice ball.
+    this.bake('proj_cage', 22, 22, (ctx) => {
+      ctx.strokeStyle = 'rgba(210,160,105,0.95)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(11, 11, 8, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(3, 11); ctx.lineTo(19, 11);
+      ctx.moveTo(11, 3); ctx.lineTo(11, 19);
+      ctx.stroke();
+    });
+    return this;
+  }
+
   bakeBullet(key = 'proj_bullet') {
     return this.bake(key, 22, 8, (ctx, w, h) => {
       const g = ctx.createLinearGradient(0, 0, 0, h);
@@ -1424,6 +1559,8 @@ export class TextureFactory {
         this.bakeRocket();
         this.bakeBullet();
         this.bakeRocketProjectile();
+        this.bakeChunk3Weapons();
+        this.bakeProjectiles();
       }],
       ['fx', () => {
         this.bakeSpark();
