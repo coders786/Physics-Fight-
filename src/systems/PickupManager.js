@@ -170,7 +170,13 @@ export class PickupManager {
     this.activePickups.push(pickup);
     this.spawned += 1;
     this.lastLanding = { x, groundY, type: kind };
+    /**
+     * Unique per capsule. Identity must not be derived from position: two
+     * medkits landing on the same column produced the same dedupe key, and the
+     * second one healed for zero.
+     */
     this._seq += 1;
+    pickup.serial = this._seq;
     this.$.effects?.ring?.(x, startY, { startScale: 0.2, endScale: 0.8, life: 260, alpha: 0.5, tint: def?.colour });
     return pickup;
   }
@@ -227,7 +233,7 @@ export class PickupManager {
     } else if (kind === 'medkit') {
       // Healing is HP, so it routes through CombatManager like any other change.
       this.$.combat?.applyDamage(fighter, {
-        sourceId: `medkit:${pickup.capsule?.x ?? 0}`,
+        sourceId: `medkit:${pickup.serial ?? this._seq}`,
         attackerId: 0,
         baseDamage: -(PICKUP_TYPES.medkit.heal ?? 30),
         type: 'heal',
